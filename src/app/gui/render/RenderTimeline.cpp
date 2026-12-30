@@ -3,13 +3,17 @@
 
 #include "app/gui/render/RenderSession.h"
 
+#include "i18n/catalog/RenderSources.h"
 #include "app/gui/CommandPalette.h"
 #include "app/gui/Layout.h"
 #include "app/gui/NavCamera.h"
 #include "app/gui/Ui.h"
 #include "app/gui/ViewportPanel.h"
+#include "data/JsonWrite.h"
 #include "i18n/catalog/Gui.h"
+#include "i18n/catalog/KeyClipboard.h"
 #include "i18n/catalog/Render.h"
+#include "i18n/catalog/Timeline.h"
 
 #include "imgui.h"
 
@@ -53,6 +57,36 @@ float RenderSession::timeline_height() const {
     return ImGui::GetFrameHeightWithSpacing() + px(66.0f) + ImGui::GetStyle().ItemSpacing.y;
 }
 
+void RenderSession::copy_keys(bool cut) {
+    if (!_clipboard.copy(_project, _sel) || !cut) return;
+    if (_project.motion.constant_speed) {
+        const auto& visits = trajectory().key_times();
+        for (size_t i = 0; i < visits.size() && i < _project.keys.size(); ++i)
+            _project.keys[i].time = visits[i];
+        _project.motion.constant_speed = false;
+        note(msg::keys_speed_off.get());
+    }
+    delete_selected(false, true);
+}
+
+void RenderSession::paste_keys(KeyClipboard::Action mode) {
+    const bool constant = _project.motion.constant_speed;
+    const auto result = (_duplicating ? _duplicate : _clipboard).paste(_project, _paste_at, _sel, mode);
+    _paste_conflict = result == KeyClipboard::Result::Conflict;
+    if (_paste_conflict) return;
+    _duplicating = false;
+    if (result == KeyClipboard::Result::MissingSource) {
+        _status = msg::keys_mismatch.get();
+        _status_err = true;
+    }
+    if (result != KeyClipboard::Result::Applied) return;
+    _playing = false;
+    if (constant) note(msg::keys_speed_off.get());
+    _time = _paste_at;
+    _sel_anchor = (int)(std::find(_sel.begin(), _sel.end(), 1) - _sel.begin());
+    project_changed();
+}
+
 void RenderSession::draw_timeline() {
     if (!_panel || !_have_project) return;
     const ImGuiStyle& st = ImGui::GetStyle();
@@ -64,7 +98,7 @@ void RenderSession::draw_timeline() {
     if (ui::IconButtonRaw("##start", Icon::SkipBack, ui::Tone::Normal)) jump(first);
     ui::help_on_hover(msg::tl_start);
     ImGui::SameLine();
-    const std::vector<double> visits = trajectory().key_times();
+    std::vector<double> visits = trajectory().key_times();
     if (ui::IconButtonRaw("##prevkey", Icon::ChevronLeft, ui::Tone::Normal)) {
         double best = first;
         for (double t : visits) if (t < _time - 1e-6) best = t;
@@ -88,11 +122,105 @@ void RenderSession::draw_timeline() {
     if (ui::IconButtonRaw("##end", Icon::SkipForward, ui::Tone::Normal)) jump(T);
     ui::help_on_hover(msg::tl_end);
     ImGui::SameLine();
+    const double fps = std::max(_project.edit_fps(), 1.0);
     char now[64];
-    const double fps = std::max(_project.output.fps, 1.0);
     std::snprintf(now, sizeof now, "%6.2f / %.2f s   #%d", _time, _project.duration(),
                   std::max(1, (int)std::lround((_time - first) * fps) + 1));
-    ui::TextRaw(now);
+    auto resize = [&](RenderProject::Resize mode) {
+        if (!_project.resize_timeline(_requested_end, mode)) return false;
+        if (mode == RenderProject::Resize::Retime) _time *= _requested_end / T;
+        _time = std::min(_time, _project.duration());
+        _playing = false;
+        project_changed();
+        visits = trajectory().key_times();
+        return true;
+    };
+    // The label changes during playback. Keep its ID stable.
+    if (ui::ButtonRaw((std::string(now) + "###time").c_str()) || ImGui::IsItemClicked(1)) {
+        _requested_end = T;
+        _resize_warning = false;
+        _duration_text = json_number_exact(T);
+        _precision_id = 0;
+        ImGui::OpenPopup("##duration");
+    }
+    const ImVec2 anchor = ImGui::GetItemRectMin();
+    ui::help_on_hover(msg::tl_length_help);
+    if (anchor.y > px(330))
+        ImGui::SetNextWindowPos(ImVec2(anchor.x, anchor.y - st.ItemSpacing.y), ImGuiCond_Appearing, ImVec2(0, 1));
+    if (ImGui::BeginPopup("##duration")) {
+        ui::Text(msg::tl_length);
+        ImGui::SameLine();
+        ui::TextDisabledRaw("(s)");
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(px(180));
+        const bool enter = ui::InputTextRaw("##seconds", &_duration_text,
+            ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
+        if (ImGui::IsItemEdited()) _resize_warning = false;
+        const bool valid = parse_transition_value(_duration_text, fps, 0, 86400, _requested_end)
+                        && _requested_end > 0;
+        ImGui::BeginDisabled(!valid);
+        if (ui::Button(msg::tl_apply_length) || (enter && valid)) {
+            if (resize(RenderProject::Resize::Extend)) ImGui::CloseCurrentPopup();
+            else _resize_warning = true;
+        }
+        ui::help_on_hover_disabled(msg::tl_apply_length_help);
+        ImGui::SameLine();
+        if (ui::Button(msg::tl_retime)) {
+            if (resize(RenderProject::Resize::Retime)) ImGui::CloseCurrentPopup();
+            else _resize_warning = _requested_end < T;
+        }
+        ui::help_on_hover_disabled(msg::tl_retime_help);
+        ImGui::EndDisabled();
+        if (valid && _resize_warning) {
+            ImGui::BeginDisabled(!_project.keys.empty() && _requested_end < first);
+            if (ui::Button(msg::tl_trim) && resize(RenderProject::Resize::Trim)) ImGui::CloseCurrentPopup();
+            ui::help_on_hover_disabled(msg::tl_trim_help);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ui::Button(msg::render_cancel)) ImGui::CloseCurrentPopup();
+        }
+        auto& tl = _project.timeline;
+        ImGui::BeginDisabled(tl.length == 0 || _project.motion_end() <= 0);
+        if (ui::Button(msg::tl_follow) && resize(RenderProject::Resize::Follow)) ImGui::CloseCurrentPopup();
+        ui::help_on_hover_disabled(msg::tl_follow_help);
+        ImGui::EndDisabled();
+        double rate = fps;
+        ImGui::SetNextItemWidth(px(100));
+        if (ui::InputDouble(msg::tl_edit_fps, &rate, "%.6g") && rate >= 1 && rate <= 240) {
+            tl.fps = rate;
+            project_changed();
+        }
+        ui::help_on_hover(msg::tl_edit_fps_help);
+        auto range = [&](const Msg& name, const Msg& help, bool review) {
+            auto* values = review ? tl.review : tl.output;
+            ImGui::PushID(name.id);
+            ui::Text(name);
+            ui::help_on_hover(help);
+            double current[2] = {_project.range_start(review), _project.range_end(review)};
+            for (int i = 0; i < 2; ++i) {
+                if (i) ImGui::SameLine();
+                ImGui::SetNextItemWidth(px(96));
+                if (ui::InputDoubleRaw(i ? "##to" : "##from", &current[i], 0, 0, "%.9g") &&
+                    current[0] >= 0 && current[1] <= T && current[1] > current[0]) {
+                    values[0] = current[0];
+                    values[1] = current[1];
+                    project_changed();
+                }
+                ui::help_on_hover(help);
+            }
+            ImGui::SameLine();
+            if (ui::Button(msg::tl_full)) {
+                values[0] = values[1] = 0;
+                project_changed();
+            }
+            ui::help_on_hover(msg::tl_full_help);
+            ImGui::PopID();
+        };
+        range(msg::tl_review, msg::tl_review_help, true);
+        range(msg::tl_export, msg::tl_export_help, false);
+        ui::TextDisabled(msg::tl_copy);
+        ImGui::EndPopup();
+    }
     ImGui::SameLine();
     ui::Checkbox(msg::tl_loop, &_loop);
 
@@ -107,7 +235,8 @@ void RenderSession::draw_timeline() {
     for (int i = 0; i < 3; i++) {
         if (i) ImGui::SameLine();
         const bool on = (int)_preview_mode == i;
-        if (ui::KeyButton(*modes[i], 0.0f, nullptr, on) && !on) {
+        if (ui::KeyButton(*modes[i], 0.0f, nullptr, on) && (!on || (_solo >= 0 && !_solo_edit))) {
+            if (!_solo_edit) solo_model(-1);
             _preview_mode = (PreviewMode)i;
             _preview_key.clear();
         }
@@ -136,10 +265,12 @@ void RenderSession::draw_timeline() {
     _timeline_hovered = hovered;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float pad = px(10.0f);
-    const double span = T * 1.04 + 1e-6;
+    const double span = _drag_key >= 0 && _key_drag_span > 0 ? _key_drag_span : T * 1.04 + 1e-6;
     auto x_of = [&](double t) { return a.x + pad + (float)(t / span) * (w - 2.0f * pad); };
     auto t_of = [&](float x) {
-        return std::clamp((double)(x - a.x - pad) / std::max(w - 2.0f * pad, 1.0f) * span, 0.0, T);
+        const double t = (double)(x - a.x - pad) / std::max(w - 2.0f * pad, 1.0f) * span;
+        // A key drag can extend the path beyond its old end.
+        return _drag_key >= 0 ? t : std::clamp(t, 0.0, T);
     };
     dl->AddRectFilled(a, b, ImGui::GetColorU32(kFrameBg), px(8.0f));
     dl->AddRect(a, b, ImGui::GetColorU32(kLine), px(8.0f));
@@ -203,6 +334,18 @@ void RenderSession::draw_timeline() {
             if (vin > 0.0)
                 dl->AddRectFilled(ImVec2(x, in_top), ImVec2(x1, lane1), shot_col(m.in, 255));
             if (pick_transition && mouse.x >= x && mouse.x < x1) {
+                // With no playback time, a ramp can be thinner than a pixel.
+                // Let the whole lane open it, splitting top and bottom if both apply.
+                if (_project.duration() == 0.0 && shots.size() == 1) {
+                    const Shot& sh = shots.front();
+                    const bool enter = sh.transition != Transition::Cut;
+                    const bool exit = sh.exit.own && sh.exit.transition != Transition::Cut;
+                    if (enter || exit) {
+                        transition_shot = 0;
+                        transition_exit = exit && (!enter || mouse.y < lane0 + lh * 0.5f);
+                        continue;
+                    }
+                }
                 // Incoming paint covers outgoing paint where the two overlap.
                 if (vin > 0.0 && mouse.y >= in_top) {
                     if (m.u_in < 1.0) transition_shot = m.in;
@@ -231,16 +374,24 @@ void RenderSession::draw_timeline() {
         dl->AddLine(ImVec2(x, lane0 - px(2.0f)), ImVec2(x, lane1 + px(1.0f)),
                     hot ? IM_COL32(255, 235, 90, 255) : col, px(hot ? 2.0f : 1.0f));
     };
+    // The last exit's end changes its offset. Like the panel, disable it
+    // when even a zero offset cannot fit the exit in the shot.
+    auto exit_fits = [&](size_t i) {
+        return i + 1 < shots.size() || exit_start((int)i) >= shots[i].start - 1e-6;
+    };
+    // An end past its room has no handle: a drag would shorten it unasked.
     for (size_t i = 0; i < shots.size(); i++) {
         const Shot& sh = shots[i];
-        if (sh.transition != Transition::Cut && sh.duration > 1e-6)
-            handle((int)i, 1, sh.start + sh.duration, IM_COL32(230, 230, 230, 150));
-        if (sh.exit.own && sh.exit.transition != Transition::Cut)
-            handle((int)i, 3, exit_start((int)i) + sh.exit.duration, IM_COL32(230, 230, 230, 150));
+        const double next = i + 1 < shots.size() ? shots[i + 1].start : T;
+        const double in_end = sh.start + sh.duration, out_end = exit_start((int)i) + sh.exit.duration;
+        if (sh.transition != Transition::Cut && sh.duration > 1e-6 && in_end <= next + 1e-6)
+            handle((int)i, 1, in_end, IM_COL32(230, 230, 230, 150));
+        if (sh.exit.own && sh.exit.transition != Transition::Cut && exit_fits(i) && out_end <= T + 1e-6)
+            handle((int)i, 3, out_end, IM_COL32(230, 230, 230, 150));
     }
     for (size_t i = 1; i < shots.size(); i++) handle((int)i, 0, shots[i].start, IM_COL32(20, 20, 24, 255));
     for (size_t i = 0; i < shots.size(); i++)
-        if (shots[i].exit.own)
+        if (shots[i].exit.own && exit_fits(i))
             handle((int)i, 2, exit_start((int)i), IM_COL32(230, 230, 230, 110));
     for (size_t i = 0; i < shots.size(); i++) {
         const std::string name = source_name(shots[i].source);
@@ -282,7 +433,7 @@ void RenderSession::draw_timeline() {
     }
     // A loop comes back to its first key: drawn there, hollow.
     if (_project.looped()) {
-        const float x = x_of(T), r = px(6.0f);
+        const float x = x_of(_project.motion_end()), r = px(6.0f);
         const ImVec2 pts[4] = {ImVec2(x, key_y - r), ImVec2(x + r, key_y),
                                ImVec2(x, key_y + r), ImVec2(x - r, key_y)};
         dl->AddPolyline(pts, 4, ImGui::GetColorU32(kTextSecondary), px(1.5f), ImDrawFlags_Closed);
@@ -294,9 +445,45 @@ void RenderSession::draw_timeline() {
     dl->AddLine(ImVec2(xh, a.y + px(4.0f)), ImVec2(xh, b.y - px(2.0f)), head, px(2.0f));
     dl->AddCircleFilled(ImVec2(xh, a.y + px(5.0f)), px(4.5f), head);
 
+    if (_duplicating && !_paste_conflict) {
+        const double target = std::clamp((double)(mouse.x - a.x - pad) /
+                                         std::max(w - 2.0f * pad, 1.0f) * span, 0.0, span);
+        _paste_at = std::round(target * fps) / fps;
+        for (const auto& key : _duplicate.keys)
+            dl->AddCircle(ImVec2(x_of(_paste_at + key.time), key_y), px(6), head, 12, px(2));
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsMouseClicked(1)) _duplicating = false;
+        else if (ImGui::IsKeyPressed(ImGuiKey_Enter) || (hovered && ImGui::IsMouseClicked(0)))
+            paste_keys(KeyClipboard::Action::Ask);
+        else ui::SetTooltipWrapped(msg::keys_place_help);
+        return;
+    }
+    if (_paste_conflict) {
+        ImGui::OpenPopup("##collision");
+        if (ImGui::BeginPopup("##collision")) {
+            if (ui::Button(msg::overwrite_replace)) paste_keys(KeyClipboard::Action::Replace);
+            ui::help_on_hover(msg::keys_replace_help);
+            if (ui::Button(msg::keys_insert)) paste_keys(KeyClipboard::Action::Insert);
+            ui::help_on_hover(msg::keys_insert_help);
+            if (ui::Button(msg::keys_append)) {
+                _paste_at = T + 1.0;
+                paste_keys(KeyClipboard::Action::Ask);
+            }
+            ui::help_on_hover(msg::keys_append_help);
+            if (ui::Button(msg::render_cancel) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+                _paste_conflict = _duplicating = false;
+            if (!_paste_conflict) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        return;
+    }
     // Input: a key is picked and dragged in time; anywhere else scrubs.
     const double frame = 1.0 / fps;
-    if (transition_shot >= 0) {
+    const bool edge = hovered && std::abs(mouse.x - x_of(T)) <= px(6) && mouse.y <= ruler_y + px(5);
+    dl->AddLine(ImVec2(x_of(T), a.y), ImVec2(x_of(T), ruler_y), head, px(3));
+    if (edge || _edge_from > 0) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    if (edge && ImGui::IsItemClicked(0)) {
+        _edge_from = T;
+    } else if (transition_shot >= 0) {
         _precision_exit = transition_exit;
         _precision_shot = transition_shot;
         const Shot& sh = shots[(size_t)transition_shot];
@@ -315,29 +502,37 @@ void RenderSession::draw_timeline() {
     } else if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
         if (hot >= 0) {
             const ImGuiIO& io = ImGui::GetIO();
-            // A plain click on a selected key keeps the group, to drag it.
+            // Keep the group until release so dragging any member moves all of it.
+            _click_key = !io.KeyShift && !io.KeyCtrl && selected(hot) ? hot : -1;
+            _key_drag_span = span;
             if (io.KeyShift || io.KeyCtrl || !selected(hot)) click_select(hot, io.KeyCtrl, io.KeyShift);
+            else _last_clicked = hot;
             // At constant speed only the ends have a time of their own.
             const bool fixed = _project.motion.constant_speed && hot > 0 &&
                                hot + 1 < (int)_project.keys.size();
+            _drag_span = span;
             _drag_key = fixed ? -1 : hot;
             _drag_key_from = _project.keys[(size_t)hot].time;
             _time = visits[(size_t)hot];
         } else {
-            _scrubbing = true;
+            _box_keys = std::abs(mouse.y - key_y) < px(10);
+            _scrubbing = !_box_keys;
             _playing = false;
         }
     }
     if (active && _drag_key >= 0 && _drag_key < (int)_project.keys.size() &&
         ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
-        const double dt = t_of(mouse.x) - t_of(ImGui::GetIO().MouseClickedPos[0].x);
+        const double dt = (mouse.x - ImGui::GetIO().MouseClickedPos[0].x) * _drag_span /
+                          std::max(1.0f, w - 2 * pad);
         const double moved = std::round((_drag_key_from + dt) / frame) * frame;
         // Every selected key shifts together, so a group keeps its spacing.
-        const double shift = std::max(0.0, moved) - _project.keys[(size_t)_drag_key].time;
+        double shift = moved - _project.keys[(size_t)_drag_key].time;
+        for (int i = 0; i < (int)_project.keys.size(); ++i)
+            if (selected(i) || i == _drag_key) shift = std::max(shift, -_project.keys[(size_t)i].time);
         if (std::fabs(shift) > 1e-9) {
             for (int i = 0; i < (int)_project.keys.size(); i++)
                 if (selected(i) || i == _drag_key)
-                    _project.keys[(size_t)i].time = std::max(0.0, _project.keys[(size_t)i].time + shift);
+                    _project.keys[(size_t)i].time += shift;
             const double keep = _project.keys[(size_t)_drag_key].time;
             std::vector<uint8_t> sel = _sel;
             std::vector<int> order;
@@ -353,7 +548,7 @@ void RenderSession::draw_timeline() {
                 _sel[i] = (size_t)order[i] < sel.size() ? sel[(size_t)order[i]] : 0;
                 if (order[i] == _drag_key) dragged = (int)i;
             }
-            _drag_key = dragged;
+            _last_clicked = _drag_key = dragged;
             // The first key always has a lens of its own: the one it showed.
             if (!_project.keys[0].own_lens) {
                 RenderProject p = _project;
@@ -386,24 +581,48 @@ void RenderSession::draw_timeline() {
             case 2:
                 // It may leave before the next one comes, not before it came;
                 // the last one's way out keeps its end and so its length moves.
-                if (last) e.duration = std::clamp(T + e.offset - v, frame, std::max(frame, T));
+                if (last) e.duration = std::clamp(T + e.offset - v, frame,
+                                                  std::max(frame, T + e.offset - sh.start));
                 else e.offset = std::clamp(v, sh.start, T) - next;
                 break;
             default:
-                if (last) e.offset = std::clamp(v - T, -T, 0.0);
-                else e.duration = std::clamp(v - exit_start((int)i), frame, std::max(frame, T));
+                if (last) e.offset = std::clamp(v - T, std::min(0.0, sh.start + e.duration - T), 0.0);
+                else e.duration = std::clamp(v - exit_start((int)i), frame,
+                                             std::max(frame, T - exit_start((int)i)));
                 break;
         }
         project_changed();
     }
-    if (_scrubbing && active) _time = std::round(t_of(mouse.x) / frame) * frame;
+    if (_box_keys && active && ImGui::IsMouseDragging(0)) {
+        const float start = ImGui::GetIO().MouseClickedPos[0].x;
+        const float left = std::min(start, mouse.x), right = std::max(start, mouse.x);
+        dl->AddRect(ImVec2(left, key_y - px(10)), ImVec2(right, key_y + px(10)), head);
+        _sel.assign(_project.keys.size(), 0);
+        for (size_t i = 0; i < visits.size() && i < _sel.size(); ++i)
+            _sel[i] = x_of(visits[i]) >= left && x_of(visits[i]) <= right;
+    }
     if (!active) {
+        if (ImGui::IsMouseReleased(0) && ImGui::GetIO().MouseDragMaxDistanceSqr[0] < 4.0f) {
+            if (_click_key >= 0 && _click_key < (int)_project.keys.size()) select_only(_click_key);
+            if (_box_keys) _time = std::round(t_of(mouse.x) / frame) * frame;
+        }
+        _click_key = -1;
+        _box_keys = false;
+    }
+    if (_scrubbing && active) _time = std::round(t_of(mouse.x) / frame) * frame;
+    if (_edge_from > 0 && active && ImGui::IsMouseDragging(0)) {
+        const double delta = ImGui::GetMouseDragDelta(0).x * _edge_from * 1.04 / std::max(1.0f, w - 2 * pad);
+        _requested_end = std::round((_edge_from + delta) * fps) / fps;
+        if (_requested_end > 0 && _requested_end != T) resize(RenderProject::Resize::Extend);
+    }
+    if (!active) {
+        _edge_from = 0;
         _drag_key = -1;
         _drag_shot = -1;
         _scrubbing = false;
     }
     if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && hot < 0 && shot_hot < 0 &&
-        transition_shot < 0)
+        transition_shot < 0 && !edge)
         add_key(std::round(t_of(mouse.x) / frame) * frame, true);
     if (hovered && hot >= 0 && ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
         if (!selected(hot)) select_only(hot);
@@ -420,6 +639,18 @@ void RenderSession::draw_timeline() {
             }
             if (ui::MenuItem(msg::key_update)) update_key_from_view(one);
         }
+        const std::string ctrl = std::string(ctrl_key_label()) + "+";
+        if (ui::MenuItem(msg::keys_copy, (ctrl + "C").c_str())) copy_keys(false);
+        ui::help_on_hover(msg::keys_copy_help);
+        if (ui::MenuItem(msg::keys_cut, (ctrl + "X").c_str())) copy_keys(true);
+        ui::help_on_hover(msg::keys_cut_help);
+        if (ui::MenuItem(msg::keys_paste, (ctrl + "V").c_str(), false, !_clipboard.keys.empty())) {
+            _paste_at = _time;
+            paste_keys(KeyClipboard::Action::Ask);
+        }
+        ui::help_on_hover_disabled(msg::keys_paste_help);
+        if (ui::MenuItem(msg::keys_duplicate, "Shift+D")) _duplicating = _duplicate.copy(_project, _sel);
+        ui::help_on_hover(msg::keys_duplicate_help);
         if (ui::MenuItem(msg::key_delete, "X")) delete_selected();
         ImGui::EndPopup();
     }
@@ -427,19 +658,14 @@ void RenderSession::draw_timeline() {
     if (_precision_id == editor && _precision_shot >= 0 && _precision_shot < (int)shots.size()) {
         const size_t i = (size_t)_precision_shot;
         Shot& sh = _project.shots[i];
-        const bool last = i + 1 == shots.size();
-        const double next = last ? T : shots[i + 1].start;
         const double start = _precision_exit ? exit_start((int)i) : sh.start;
-        const double space = !_precision_exit ? next - sh.start :
-                             last ? T + sh.exit.offset - sh.start : T - start;
         const ImVec2 cursor = ImGui::GetCursorScreenPos();
         const float width = std::min(px(148.0f), w);
         ImGui::SetCursorScreenPos(ImVec2(std::clamp(x_of(start), a.x, std::max(a.x, b.x - width)),
                                          lane0 - ImGui::GetFrameHeight()));
         ImGui::SetNextItemWidth(width);
         ImGui::PushID("timeline");
-        if (precision_field(_precision_exit ? sh.exit.duration : sh.duration, fps, 0,
-                            std::clamp(space, 0.0, 3600.0)))
+        if (precision_field(_precision_exit ? sh.exit.duration : sh.duration, fps, 0, 3600.0))
             project_changed();
         ImGui::PopID();
         ImGui::SetCursorScreenPos(cursor);
@@ -475,6 +701,13 @@ void RenderSession::draw_preview_pane() {
     dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, 255));
     if (_frames.texture())
         dl->AddImage((ImTextureID)(intptr_t)_frames.texture(), a, b, ImVec2(0, 1), ImVec2(1, 0));
+    if (uses_model_pool() && _pool.waiting) {
+        dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, 155));
+        const char* label = _status_err ? msg::model_unloaded.get() : gmsg::viewer_loading.get();
+        const ImVec2 size = ImGui::CalcTextSize(label);
+        dl->AddText(ImVec2(a.x + (dw - size.x) * 0.5f, a.y + (dh - size.y) * 0.5f),
+                    IM_COL32_WHITE, label);
+    }
     dl->AddRect(a, b, IM_COL32(90, 220, 255, 160));
     const bool hovered = ImGui::IsItemHovered();
     const bool active = ImGui::IsItemActive();
@@ -564,7 +797,7 @@ void RenderSession::steer_preview(bool hovered, bool active) {
 
     int k = _pv_key < (int)_project.keys.size() ? _pv_key : -1;
     if (k < 0) {
-        const double half = 0.5 / std::max(_project.output.fps, 1.0);
+        const double half = 0.5 / std::max(_project.edit_fps(), 1.0);
         const std::vector<double>& visits = trajectory().key_times();
         for (int i = 0; i < (int)visits.size(); i++)
             if (std::fabs(visits[(size_t)i] - _time) < half ||

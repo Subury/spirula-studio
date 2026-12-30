@@ -172,7 +172,6 @@ void GuiApp::fill_masking(PrepJob& prep) const {
     prep.mask_negative_prompt = mask_model.text ? m.negative_prompt : "";
     prep.mask_feature_prompt = mask_model.text ? m.feature_prompt : "";
     prep.mask_keep_subject = m.keep_subject;
-    prep.mask_max_image_size = m.max_image_size;
     prep.mask_dilate_ratio = m.boundary_ratio();
     prep.mask_threshold = m.threshold;
     prep.mask_nms = m.nms;
@@ -223,6 +222,7 @@ void GuiApp::sync_dataset_jobs() {
     prep.resume = _resume;
     prep.video_fps = _sfm_job.prep.video_fps;
     prep.adaptive_fps = _sfm_job.prep.adaptive_fps;
+    prep.adaptive_group = _sfm_job.prep.adaptive_group;
     prep.adaptive_range = _sfm_job.prep.adaptive_range;
     prep.track_camera = _sfm_job.prep.track_camera;
     prep.track_overlap = _sfm_job.prep.track_overlap;
@@ -274,7 +274,10 @@ void GuiApp::sync_dataset_jobs() {
     _colmap_job.inference_devices = prep.inference_devices;
     _colmap_job.video_fps = prep.video_fps;
     _colmap_job.adaptive_fps = prep.adaptive_fps;
+    _colmap_job.adaptive_group = prep.adaptive_group;
     _colmap_job.adaptive_range = prep.adaptive_range;
+    _colmap_job.track_camera = prep.track_camera;
+    _colmap_job.track_overlap = prep.track_overlap;
     _colmap_job.sharp_window = prep.sharp_window;
     _colmap_job.skip_blurry = prep.skip_blurry;
     _colmap_job.blur_px = prep.blur_px;
@@ -294,7 +297,6 @@ void GuiApp::sync_dataset_jobs() {
     _colmap_job.mask_negative_prompt = prep.mask_negative_prompt;
     _colmap_job.mask_feature_prompt = prep.mask_feature_prompt;
     _colmap_job.mask_keep_subject = prep.mask_keep_subject;
-    _colmap_job.mask_max_image_size = prep.mask_max_image_size;
     _colmap_job.mask_dilate_ratio = prep.mask_dilate_ratio;
     _colmap_job.mask_threshold = prep.mask_threshold;
     _colmap_job.mask_nms = prep.mask_nms;

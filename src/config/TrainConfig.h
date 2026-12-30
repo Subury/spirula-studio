@@ -280,6 +280,8 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(int, loss_scale_min_pixels, 1920, "loss", "advanced", "")              \
     X(int, num_loss_scales, 0, "loss", "advanced", "")                       \
     X(float, alpha_loss_weight, 0.5f, "loss", "basic", "")                   \
+    X(int, alpha_loss_warmup, 2500, "loss", "advanced", "")                  \
+    X(std::string, alpha_loss_warmup_schedule, "quadratic", "loss", "advanced", "linear|cosine|quadratic|quartic|step") \
     X(float, alpha_loss_weight_under, 0.0f, "loss", "basic", "")             \
     X(float, loss_saturation_threshold, -1.0f, "loss", "advanced", "")       \
     X(float, loss_luminance_normalization, 0.0f, "loss", "advanced", "")     \
@@ -498,6 +500,7 @@ struct TrainConfig {
 #define SS_SCHEDULE_STEP_FIELDS(X) \
     X(refine_every) X(refine_start_iter) X(refine_stop_num_iter) X(refine_stop_iter) \
     X(distortion_reg_warmup) X(alpha_reg_warmup) X(median_warmup) \
+    X(alpha_loss_warmup) \
     X(pca_reg_start_iter) X(erank_reg_warmup) X(erank_reg_s3_warmup) \
     X(bilagrid_lr_warmup) X(bilagrid_depth_lr_warmup) X(bilagrid_normal_lr_warmup) \
     X(ppisp_lr_warmup) X(calib_warp_start_iter) X(background_noise_warmup) \
@@ -613,6 +616,8 @@ inline bool train_apply_preset(TrainConfig& c, const std::string& name) {
         c.cap_max = 200000;
         c.apply_loss_for_mask = true;
         c.background_mode = "skybox";
+        c.alpha_loss_warmup = 1000;
+        c.alpha_loss_warmup_schedule = "cosine";
         c.depth_distortion_reg = 0.01f;
         // c.rgb_distortion_reg = 0.01f;
         c.erank_reg = 0.05f;
@@ -867,7 +872,7 @@ inline bool train_mask_is_segment_and_ignore(const TrainConfig& c) {
 
 // Whether segmented pixels keep their RGB loss, so the background trains there.
 // Unset, on only for a skybox: a fixed colour can't learn, so splats would fill
-// in. `segment` also needs a draw, under which the skybox shows nowhere else.
+// in where the mask wants empty space.
 inline bool train_mask_preserves_background(const TrainConfig& c) {
     const bool skybox = c.background_mode == "skybox";
     switch (resolve_train_mask_mode(c)) {
@@ -876,6 +881,19 @@ inline bool train_mask_preserves_background(const TrainConfig& c) {
     case ResolvedMaskMode::SegmentAndIgnore: return c.preserve_background.value_or(skybox);
     default: return false;
     }
+}
+
+// The draw covers every pixel but segments, so with none it would leave a color
+// or skybox unused: the background the user picked wins, and the draw is off.
+inline bool train_suppression_applies(const TrainConfig& c, ResolvedMaskMode m) {
+    return c.background_mode == "black" || m == ResolvedMaskMode::Segment ||
+           m == ResolvedMaskMode::SegmentAndIgnore;
+}
+
+// background_transparency_suppression as the run uses it.
+inline std::string train_background_suppression(const TrainConfig& c) {
+    return train_suppression_applies(c, resolve_train_mask_mode(c))
+        ? c.background_transparency_suppression : "none";
 }
 
 // What validation scores, by metrics.json's prefix. Unset, colour correction

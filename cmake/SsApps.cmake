@@ -856,7 +856,6 @@ if(SS_BUILD_GUI)
         # The option table as the dataset panel reads it, against the real one.
         add_executable(sfm_options_test
             ${SS_SRC}/app/gui/tests/sfm_options_test.cpp
-            ${SS_SRC}/app/gui/SfmInProcess.cpp
             ${SS_SRC}/app/gui/SfmOptions.cpp)
         ss_configure_app(sfm_options_test)
         target_link_libraries(sfm_options_test PRIVATE ss_sfm)
@@ -1155,6 +1154,16 @@ if(SS_BUILD_SAM)
     target_compile_options(licenses_cli_test PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
 endif()
+
+# Unknown commands and options through the real binary, in every build.
+add_executable(cli_arguments_test ${SS_SRC}/app/tests/cli_arguments_test.cpp)
+add_dependencies(cli_arguments_test spirula)
+target_compile_definitions(cli_arguments_test PRIVATE
+    SS_SPIRULA_EXE="$<TARGET_FILE:spirula>"
+    SS_EXPECT_GUI=$<BOOL:${SS_BUILD_GUI}>)
+set_property(TARGET cli_arguments_test PROPERTY CXX_STANDARD 17)
+target_compile_options(cli_arguments_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SPLAT_CXX_FLAGS}>)
+add_test(NAME cli_arguments_test COMMAND cli_arguments_test)
 
 # ---------------------------------------------------------------------------
 # One copy of each source per executable: a file also archived in a static
