@@ -574,7 +574,8 @@ int engine_densify_step(int step, int max_steps, const DensifyConfig& cfg) {
         num_relocated = relocate_splats_with_long_axis_split_tensor(
             cur_num_splats, cfg.min_opacity, split_opacity_k, cfg.min_split_opacity,
             cfg.reset_split_parent, min_share,
-            (float)std::max(kLowCostMinAge, 2 * cfg.refine_every), kAdamBeta2,
+            (float)std::max(kLowCostMinAge, 2 * cfg.refine_every),
+            spirula::env_on("INSTANTGS_OPTIM") ? 0.9985f : kAdamBeta2,
             dv_means, dv_quats, dv_scales, dv_opacs, dv_features_dc, dv_features_sh,
             dv_g1_means, dv_g1_quats, dv_g1_scales, dv_g1_opacs, dv_g1_features_dc, dv_g1_features_sh,
             dv_g2_means, dv_g2_quats, dv_g2_scales, dv_g2_opacs, dv_g2_features_dc, dv_g2_features_sh,

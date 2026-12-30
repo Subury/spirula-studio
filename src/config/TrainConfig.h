@@ -404,7 +404,11 @@ inline bool train_choice_valid(const std::string& value, const char* choices) {
     X(std::string, point_color_transfer, "", "colorspace", "advanced", "srgb|srgb-clamped|aces|filmic|uncharted2|none") \
     X(std::string, point_color_gamut, "", "colorspace", "basic", "Rec.709|ACES2065-1|ACEScg|Rec.2020|AdobeRGB|ProPhotoRGB|DCI-P3|none") \
                                                                              \
-    /* ==== perf -- speed and memory; none of these change the result ==== */\
+    /* ==== perf -- speed and memory ==== */                                 \
+    X(bool, instantgs, false, "perf", "basic", "")                           \
+    X(bool, instantgs_graph, false, "perf", "advanced", "")                  \
+    X(int, instantgs_cache_mb, 0, "perf", "advanced", "")                    \
+    X(float, instantgs_compact, 1.0f, "perf", "advanced", "")                 \
     X(std::string, cache_images, "disk", "perf", "basic", "cpu|disk")        \
     X(int, train_batch_size, 0, "perf", "basic", "")                         \
     X(float, batch_reference, 800.0f, "perf", "advanced", "")                \
@@ -708,6 +712,23 @@ inline void train_resolve_macros(TrainConfig& c,
     auto restore = [&](const char* macro, const char* key, auto m) {
         if (base && explicit_flags.count(macro)) put(key, c.*m, base->*m);
     };
+
+#ifndef SS_BACKEND_VULKAN
+    restore("instantgs_graph", "instantgs", &TrainConfig::instantgs);
+    restore("instantgs_graph", "packed", &TrainConfig::packed);
+    restore("instantgs_graph", "bin_tile_size", &TrainConfig::bin_tile_size);
+    if (c.instantgs_graph) {
+        put("instantgs", c.instantgs, true);
+        put("packed", c.packed, false);
+        put("bin_tile_size", c.bin_tile_size, 16);
+    }
+    restore("instantgs", "split_batch", &TrainConfig::split_batch);
+    restore("instantgs", "perceptual_loss", &TrainConfig::perceptual_loss);
+    if (c.instantgs && c.primitive == "3dgs") {
+        put("split_batch", c.split_batch, false);
+        put("perceptual_loss", c.perceptual_loss, "ssim");
+    }
+#endif
 
     // Splat budget and run length together: raising one without the other
     // just spends longer on splats that never get refined.

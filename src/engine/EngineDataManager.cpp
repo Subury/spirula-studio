@@ -6,6 +6,7 @@
 #include "engine/EngineCommon.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
+#include "engine/InstantGsRgbCache.h"
 #include "i18n/catalog/Log.h"
 
 #include <algorithm>
@@ -48,6 +49,15 @@ void engine_setup_data_manager(
     // Drop the existing manager first so its scheduler / worker threads are
     // joined before we begin spinning up new ones.
     _val_fetched_index = -1;
+#ifndef SS_BACKEND_VULKAN
+    spirula::instantgs_rgb::cache.reset();
+    const auto uniform = [](const auto& v) {
+        return v.empty() || std::all_of(v.begin(), v.end(), [&](auto x) { return x == v.front(); });
+    };
+    if (!cfg.fetch_only && K_per_camera.empty() &&
+        uniform(widths) && uniform(heights) && uniform(camera_models) && uniform(camera_distortions))
+        spirula::instantgs_rgb::cache.configure(image_filenames.size(), train_indices.size());
+#endif
     engine().val_dm.reset();
     engine().dm.reset();
     engine().gt_mean_luma.clear();
@@ -124,9 +134,10 @@ static constexpr int kViewStatsPushEvery = 100;
 static EngineStepConfig _resolve_split_vs_fpbo(const EngineStepConfig& cfg,
                                                int64_t max_batch_known,
                                                int max_face_passes) {
-    // Faces of unequal size are rendered one pass per size, which accumulates
-    // grad across passes -- the very thing FPBO cannot do.
-    if (max_face_passes > 1) {
+    // FPBO cannot accumulate across face sizes or import non-fused SH and
+    // Adam state. Keep the old layout even if a resumed run requests a joint batch.
+    if (max_face_passes > 1 ||
+        (engine().optim.initialized && !engine().optim.fused_state_active)) {
         EngineStepConfig out = cfg;
         out.optim.use_fused_proj_bwd_optim = false;
         return out;
@@ -138,11 +149,6 @@ static EngineStepConfig _resolve_split_vs_fpbo(const EngineStepConfig& cfg,
     // max_batch_known == -1 -> caller couldn't determine ahead of time;
     // treat as "may exceed 1" so the user gets the memory-safe path.
     bool batch_le_one = (max_batch_known > 0 && max_batch_known <= 1);
-    // No way back: a run on the split layout stays on it at one image too.
-    if (batch_le_one && engine().optim.initialized && !engine().optim.fused_state_active) {
-        out.optim.use_fused_proj_bwd_optim = false;
-        return out;
-    }
     if (batch_le_one) {
         out.optim.split_batch = false;
         if (!warned) {
@@ -388,6 +394,13 @@ std::map<std::string, float> engine_train_step_managed(
 
         if (b.K <= 1 && b.input_source_models.empty()) {
             // Standard path: GT is already at engine shape, no warp needed.
+#ifndef SS_BACKEND_VULKAN
+            const bool cache_rgb = spirula::instantgs_options.enabled && primitive == "3dgs" &&
+                spirula::instantgs_rgb::cache.enabled() && !engine().color_space.image_enabled &&
+                b.rgb_dtype == PixelDType::UINT8 && b.rgb_view.data == b.rgb_buffer.data() &&
+                (!cfg.optim.split_batch || b.num == 1);
+            spirula::instantgs_rgb::Binding rgb(cache_rgb, b.rgb_view, b.indices, b.resolution_divisor);
+#endif
             return engine_train_step(
                 step, max_steps,
                 std::move(primitive), sh_degree, packed,
@@ -483,6 +496,9 @@ std::vector<int32_t> engine_take_empty_masks() {
 }
 
 void engine_stop_train_prefetch() {
+#ifndef SS_BACKEND_VULKAN
+    spirula::instantgs_rgb::cache.reset();
+#endif
     if (engine().dm) engine().dm->stop_prefetch();
 }
 

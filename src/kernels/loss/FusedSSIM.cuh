@@ -3,6 +3,13 @@
 #include "core/Common.cuh"
 #include <core/Tensor.h>
 
+// RGB-only training with unmasked images and the engine's fixed loss adjoints.
+// Replaces grad and loss_map, accumulating the two RGB sums in raw_losses[0].
+float instantgs_fused_rgb_ssim_async(
+    BufferView<4> render, BufferView<4> ref, float l1, float l2, float dL_dmap,
+    BufferView<4> grad, BufferView<4> loss_map, bool write_rgb_map,
+    float map_weight, int map_mode, float* raw_losses, AsyncReadout<float>& readout
+);
 
 /* == AUTO HEADER GENERATOR - DO NOT EDIT THIS LINE OR ANYTHING BELOW THIS LINE == */
 

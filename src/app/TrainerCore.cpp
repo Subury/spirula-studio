@@ -7,6 +7,10 @@
 #include "app/ForecastTrace.h"
 #include "backend/api/BackendRuntime.h"
 #include "core/Env.h"
+#include "core/InstantGs.h"
+#ifdef SS_IG_PAPER
+#include "engine/EnginePaper.h"
+#endif
 #include "core/HardwareThreads.h"
 #include "core/SphericalBeta.h"
 #include "core/SphericalVoronoi.h"
@@ -53,6 +57,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -1099,6 +1104,20 @@ template <typename T>
 static std::string choice_error(const T&, const char*, const char*) { return {}; }
 
 std::string train_config_error(const TrainConfig& c) {
+    if (c.instantgs_graph && (!c.instantgs || c.packed))
+        return lfmt(lmsg::err_bad_flag_value, {"--instantgs-graph", "requires --instantgs 1 --packed 0"});
+    if (c.instantgs_cache_mb < 0 || (c.instantgs_cache_mb && !c.instantgs))
+        return lfmt(lmsg::err_bad_flag_value, {"--instantgs-cache-mb", std::to_string(c.instantgs_cache_mb)});
+    if (c.instantgs && c.primitive != "3dgs")
+        return lfmt(lmsg::err_bad_flag_value, {"--instantgs", c.primitive});
+#ifdef SS_BACKEND_VULKAN
+    if (c.instantgs)
+        return lfmt(lmsg::err_bad_flag_value, {"--instantgs", "Vulkan"});
+#endif
+    if (!(c.instantgs_compact >= 0.25f && c.instantgs_compact <= 1.0f) ||
+        (!c.instantgs && c.instantgs_compact != 1.f))
+        return lfmt(lmsg::err_bad_flag_value,
+                    {"--instantgs-compact", std::to_string(c.instantgs_compact)});
 #define SS_CHECK_CHOICE(type, member, default_, section, tier, choices)      \
     if (std::string error = choice_error(c.member, #member, choices);          \
         !error.empty()) return error;
@@ -1904,6 +1923,16 @@ void TrainerSession::setup_engine_steps() {
     const int64_t N = ds.num_cameras;
     const int64_t num_train = N - (int64_t)ds.val_indices.size();
     const int train_bs = plan_batch_size(num_train);
+    // FPBO cannot accumulate across differently shaped sub-batches. Decide
+    // before the first step, since optimizer state layouts cannot be mixed.
+    if (cfg.instantgs && !cfg.split_batch && train_bs > 1) {
+        const auto varied = [](const auto& v) {
+            return std::adjacent_find(v.begin(), v.end(), std::not_equal_to<>()) != v.end();
+        };
+        if (post.any_warp || varied(ds.widths) || varied(ds.heights) ||
+            varied(ds.camera_models) || varied(ds.camera_distortions))
+            cfg.split_batch = true;
+    }
     _batch_size = train_bs;
     _batches_per_epoch = (int)std::max<int64_t>(1, (num_train + train_bs - 1) / train_bs);
 
@@ -2079,9 +2108,101 @@ void TrainerSession::setup_engine_steps() {
     if (!cfg.resume.empty()) restore_checkpoint();
 }
 
+#ifdef SS_IG_PAPER
+static bool paper_support(const TrainConfig& cfg,const ParsedDataset& data,const PostSplitCameras& views) {
+    if (data.camera_models.empty()) return false;
+    // It can ignore what a mask covers, not learn that nothing is there.
+    if (train_mask_applies_alpha_loss(cfg) && !data.mask_filenames.empty()) return false;
+    for (int m:views.redistort_models) if (m>=0) return false;
+    const bool allow_fish=spirula::env_on("INSTANTGS_FISHEYE");
+    if (data.camera_distortions.size()!=data.camera_models.size()) return false;
+    for (size_t i=0;i<data.camera_models.size();++i) {
+        const auto m=CameraModelType(data.camera_models[i]);
+        const auto d=CameraDistortionType(data.camera_distortions[i]);
+        if (m==CameraModelType::EQUIRECTANGULAR && views.K_per_camera[i]>1) continue;
+        if (views.K_per_camera[i]>1) return false;
+        if (m==CameraModelType::PINHOLE) {
+            if (d!=CameraDistortionType::None && d!=CameraDistortionType::OpenCV) return false;
+            continue;
+        }
+        if (!allow_fish || m!=CameraModelType::FISHEYE) return false;
+        if (d==CameraDistortionType::None) continue;
+        if (d!=CameraDistortionType::ThinPrism && d!=CameraDistortionType::OpenCV) return false;
+    }
+    return true;
+}
+#endif
+
+#ifdef SS_IG_PAPER
+// A uniform sample of a dense cloud leaves almost nothing in the background to grow
+// from. Keep the points beyond both the cameras and half the cloud first, up to half
+// the sample.
+static ColmapPoints3D paper_seed_points(const ParsedDataset& ds, int64_t count) {
+    const auto& pts=ds.points;
+    if (pts.num()<=count) return pts;
+    double center[3]{},extent=0;
+    for (int64_t i=0;i<ds.num_cameras;++i)
+        for (int k=0;k<3;++k) center[k]+=ds.c2w[i*12+k*4+3]/double(ds.num_cameras);
+    const auto distance=[&](double x,double y,double z) {
+        return std::hypot(x-center[0],y-center[1],z-center[2]);
+    };
+    for (int64_t i=0;i<ds.num_cameras;++i)
+        extent=std::max(extent,distance(ds.c2w[i*12+3],ds.c2w[i*12+7],ds.c2w[i*12+11]));
+    std::vector<int64_t> order(pts.num());
+    std::iota(order.begin(),order.end(),0);
+    std::shuffle(order.begin(),order.end(),std::mt19937(42));
+    std::vector<double> away(pts.num());
+    for (int64_t i : order) away[i]=distance(pts.xyz[i*3],pts.xyz[i*3+1],pts.xyz[i*3+2]);
+    auto sorted=away;
+    const auto middle=sorted.begin()+sorted.size()/2;
+    std::nth_element(sorted.begin(),middle,sorted.end());
+    const double reach=std::max(1.1*extent,*middle);
+    const auto inner=std::stable_partition(order.begin(),order.end(),[&](int64_t i) { return away[i]>reach; });
+    const int64_t outer=std::min<int64_t>(inner-order.begin(),count/2);
+    std::copy_n(inner,std::min<int64_t>(count-outer,order.end()-inner),order.begin()+outer);
+    order.resize(std::min<int64_t>(count,outer+(order.end()-inner)));
+    std::fprintf(stderr,"[instantgs-paper] seeds=%zu in the background=%lld\n",order.size(),(long long)outer);
+    ColmapPoints3D kept;
+    for (int64_t i : order)
+        for (int k=0;k<3;++k) {
+            kept.xyz.push_back(pts.xyz[i*3+k]);
+            kept.rgb.push_back(pts.rgb[i*3+k]);
+        }
+    return kept;
+}
+#endif
+
 // Where the run's first splats come from: the dataset's point cloud, an
 // --init-ply warm start, or both. A resume overwrites them either way.
 SeedSplats TrainerSession::seed_world(const ColorResolution& color) {
+#ifdef SS_IG_PAPER
+    if (spirula::env_on("INSTANTGS_PAPER") && paper_support(cfg,ds,post)) {
+        if (cfg.primitive!="3dgs" || cfg.sh_degree!=3 || cfg.sb_lobes ||
+            !cfg.init_ply.empty() || !cfg.resume.empty() || !cfg.disable_viewer ||
+            cfg.save_full_checkpoint || cfg.use_bilateral_grid_for_geometry ||
+            cfg.instantgs_graph || !cfg.preallocate_splat_tensors ||
+            (cfg.num_iterations!=1000 && cfg.num_iterations<1600))
+            throw std::invalid_argument("InstantGS paper needs a fresh headless RGB SH3 training run "
+                "with 1000 steps or at least 1600, preallocation, no geometry grid or full checkpoint");
+        if (cfg.use_bilateral_grid && (!cfg.use_ppisp || !cfg.apply_ppisp_before_bilagrid ||
+            cfg.bilagrid_adagrad_lr<=0 || !cfg.use_adagrad_bilagrid_optim || cfg.quantization_level!=0))
+            throw std::invalid_argument("InstantGS needs PPISP before an FP32 AdaGrad color grid");
+        if (cfg.use_calib_warp && cfg.calib_warp_parallax)
+            throw std::invalid_argument("InstantGS RGB calibration does not render parallax depth");
+        auto init=cfg;
+        init.cap_max=std::min(cfg.cap_max,300000);
+        init.min_init_fraction=0;
+        auto model=seed_splats(paper_seed_points(ds,init.cap_max),init,color,&post);
+        const auto cap=size_t(cfg.cap_max);
+        model.means.resize(3*cap);
+        model.quats.resize(4*cap);
+        model.scales.resize(3*cap);
+        model.opacities.resize(cap);
+        model.features_dc.resize(3*cap);
+        model.features_sh.resize(45*cap);
+        return model;
+    }
+#endif
     if (cfg.init_ply.empty() || !cfg.resume.empty())
         return seed_splats(ds.points, cfg, color, &post);
 
@@ -2209,6 +2330,8 @@ void TrainerSession::prune_checkpoints() {
 // One step. Split out of train() so a front-end that keeps its own loop
 // shares this per-step config rather than rebuilding it.
 std::map<std::string, float> TrainerSession::train_step(int step) {
+    spirula::InstantGsStep profile(cfg.instantgs, cfg.instantgs_compact,
+                                   cfg.instantgs_graph, cfg.instantgs_cache_mb);
     int sh_degree_to_use = step / std::max(cfg.sh_degree_warmup_every, 1);
     EngineStepConfig sc = build_step_config(cfg, st, step);
     auto losses = engine_train_step_managed(
@@ -2558,6 +2681,27 @@ void TrainerSession::train_steps(const TrainerCallbacks& cb) {
     auto save_ready = [&] {
         return pending.valid() && pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
     };
+#ifdef SS_IG_PAPER
+    PaperTimings paper{};
+    if (spirula::env_on("INSTANTGS_PAPER")) {
+        if (!paper_support(cfg,ds,post)) {
+            // A short fast schedule on the native trainer is a poor model nobody asked for.
+            if (spirula::env_on("INSTANTGS_STRICT"))
+                throw std::invalid_argument("The fast trainer does not support this scene (its cameras, or masks "
+                    "that must be learned as empty space). Use `spirula train` instead");
+            std::fprintf(stderr,"[instantgs-paper] native camera fallback\n");
+        } else {
+            std::lock_guard<std::mutex> lock(engine_mutex);
+            paper=engine_train_paper(ds.train_indices,int(post.n_post),cfg.num_iterations,
+                cfg.sampling_seed,cfg.instantgs_compact,cfg.ssim_lambda,cfg.use_ppisp,
+                cfg.use_bilateral_grid,cfg.bilagrid_adagrad_lr,cfg.bilagrid_tv_loss_weight);
+            _live_splats=engine_get_cur_num_splats();
+            cfg.primitive="mip";
+            step=cfg.num_iterations;
+            cur_step=step;
+        }
+    }
+#endif
     for (; step < cfg.num_iterations; step++) try {
         // Pause gate + render-fairness yield: give viewer render workers an
         // uncontended window to take the engine mutex.
@@ -2852,6 +2996,12 @@ void TrainerSession::train_steps(const TrainerCallbacks& cb) {
         _end_time = std::chrono::steady_clock::now();
     }
     training_time_s = elapsed_seconds();
+#ifdef SS_IG_PAPER
+    if (paper.seconds>0) {
+        std::fprintf(stderr,"[instantgs-paper] including_setup_and_export=%.6f\n",training_time_s);
+        training_time_s=paper.seconds;
+    }
+#endif
     reap();
     // Pool capacities are a monotonic high-water mark, so reading them after
     // the loop gives the training-time peak.

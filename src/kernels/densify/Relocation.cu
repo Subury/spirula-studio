@@ -4,6 +4,8 @@
 
 #include "kernels/densify/DensifyQuantCopy.cuh"
 #include "kernels/densify/DensifyInternal.cuh"
+#include "kernels/densify/RelocationMask.cuh"
+#include "core/InstantGs.h"
 
 #include <algorithm>
 
@@ -101,6 +103,8 @@ __global__ void relocate_with_long_axis_split_kernel(
             g2_opacs[at] = 0.0f;
             g1_features_dc[at] = make_float3(0.0f);
             g2_features_dc[at] = make_float3(0.0f);
+        } else if (g2_opacs) {
+            g2_opacs[at] = 0.f;
         }
         _zero_quant_non_sh_all(non_sh, at);
         if constexpr (sizeof(g_features_sh_t3) == sizeof(short3)) {
@@ -114,7 +118,7 @@ __global__ void relocate_with_long_axis_split_kernel(
             _zero_quant_sh_for_splat<4>(
                 (uint8_t*)g1_features_sh, at, num_sh,
                 sh_quant_bounds, sh_bounds_per_splat);
-        } else {
+        } else if (g1_features_sh) {
             for (int i = 0; i < num_sh; ++i) {  // TODO: slow; more cache friendly way to do so?
                 g1_features_sh[num_sh*at+i] = g_features_sh_t3{0,0,0};
                 g2_features_sh[num_sh*at+i] = g_features_sh_t3{0,0,0};
@@ -364,10 +368,29 @@ int64_t relocate_splats_with_long_axis_split_tensor(
         quantile_of_positive_finite_elements_internal(
             cost, 1, (int)cur_num_splats, top_up, /*return_reciprocal=*/false,
             /*abs_input=*/false, cut);
-        cudaMemcpy(&cost_cut, cut, sizeof(float), cudaMemcpyDeviceToHost);
-        if (cost_cut > 0.0f && std::isfinite(cost_cut)) {
-            mask_cost = cost;
-            find_relocated();
+        if (spirula::instantgs_on("INSTANTGS_PRUNE")) {
+            if (spirula::env_on("INSTANTGS_TRACE")) {
+                static thread_local bool reported = false;
+                if (!reported) {
+                    std::fprintf(stderr, "[instantgs] device relocation threshold\n");
+                    reported = true;
+                }
+            }
+            // The live-move counter stays zero during the first, dead-only
+            // pass. Reuse it for the combined count without another memset.
+            const int32_t dead = num_relocate_host[0];
+            refine_relocation_mask_kernel<<<_LAUNCH_ARGS_1D(cur_num_splats, 256)>>>(
+                cur_num_splats, cost, cut, mask, num_relocate_ptr + 1, dst_indices);
+            CHECK_DEVICE_ERROR(cudaGetLastError());
+            CHECK_DEVICE_ERROR(cudaMemcpy(num_relocate_host, num_relocate_ptr + 1,
+                                          sizeof(int32_t), cudaMemcpyDeviceToHost));
+            num_relocate_host[1] = num_relocate_host[0] - dead;
+        } else {
+            cudaMemcpy(&cost_cut, cut, sizeof(float), cudaMemcpyDeviceToHost);
+            if (cost_cut > 0.0f && std::isfinite(cost_cut)) {
+                mask_cost = cost;
+                find_relocated();
+            }
         }
     }
 

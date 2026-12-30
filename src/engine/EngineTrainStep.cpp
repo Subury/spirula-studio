@@ -6,6 +6,11 @@
 #include <chrono>
 #include "engine/EngineInternal.h"
 #include "core/Env.h"
+#ifndef SS_BACKEND_VULKAN
+#include "core/InstantGs.h"
+#include "core/InstantGsGraph.h"
+#include "engine/InstantGsOptim.h"
+#endif
 #include "engine/EngineCommon.h"
 #include "engine/EngineState.h"
 #include "shaders/screen_layout.h"
@@ -30,11 +35,12 @@ static void _visit_accumulate_camera_stats(const std::string& primitive) {
     const bool packed = engine().packed;
     const int64_t n_isect = packed ? (int64_t)engine().fwd.camera_ids.size() : (int64_t)C * N;
     const bool gut = engine_primitive_eval3d(primitive);
+    const auto& gradients = engine().fwd.v_splats_s[0];
+    const int offset = gradients.cols() == 1 ? 0 : gut ? SCRG_OPAC : SCR2_OPAC;
     visit_camera_stats_zero_tensor(C, cam_map, v.cam_sum, v.cam_cnt);
     visit_camera_stats_tensor(
         n_isect, N, C, packed, engine().fwd.camera_ids, engine().fwd.gaussian_ids,
-        engine().fwd.v_splats_s[0], gut ? SCRG_STRIDE : SCR2_STRIDE,
-        gut ? SCRG_OPAC : SCR2_OPAC, engine().optim.visit_counters, cam_map,
+        gradients, (int)gradients.cols(), offset, engine().optim.visit_counters, cam_map,
         v.cam_sum, v.cam_cnt);
 }
 
@@ -118,13 +124,32 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
     int sh_degree,
     bool packed,
     BufferView<1> bilagrid_cam_indices,
-    const EngineStepConfig& cfg
+    const EngineStepConfig& cfg,
+    bool prepared = false
 ) {
     // Times the whole fwd+bwd for the binning search. Free: the loss values
     // this returns are read back from the device, so the call already ends on
     // a sync and the wall time here is the step's device time.
     const auto step_t0 = std::chrono::steady_clock::now();
     const double alloc_t0 = DevicePool::global().alloc_seconds();
+#ifdef SS_BACKEND_VULKAN
+    if (spirula::env_on("INSTANTGS_OPTIM"))
+        throw std::runtime_error("SS_INSTANTGS_OPTIM=1 requires the CUDA backend");
+#else
+    if (spirula::instantgs_optim::requested()) {
+        const auto& o = cfg.optim;
+        if (!engine().in_train_step || !spirula::env_on("INSTANTGS_RASTER") ||
+            !o.use_fused_proj_bwd_optim || o.split_batch || !o.use_per_splat_bias_correction ||
+            o.quantization_level != 0 || o.sh_value_bits != 32 || o.sh_optim_bits != 32 ||
+            o.non_sh_optim_bits != 32 || cfg.pca_reg.neighbors != 0 || engine().sb_lobes ||
+            engine().num_sh != 15 || sh_degree < 0 || engine().max_num_splats > INT32_MAX)
+            throw std::runtime_error(
+                "SS_INSTANTGS_OPTIM=1 requires SS_INSTANTGS_RASTER=1 and joint 3dgs training. "
+                "Use --instantgs 1 --use-fused-proj-bwd-optim 1 --split-batch 0 "
+                "--quantization-level 0 --use-per-splat-bias-correction 1 "
+                "--pca-reg-neighbors 0 --sb-lobes 0 --sh-degree 3");
+    }
+#endif
     engine_bin_tile_claim();
     if (!cfg.optim.use_fused_proj_bwd_optim) engine_leave_fused_path();
     engine().optim.use_fused_proj_bwd_optim = cfg.optim.use_fused_proj_bwd_optim;
@@ -135,8 +160,10 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
                                   (cfg.optim.quantization_level != 0);
     engine().grad.fp32_geometry = cfg.optim.keep_fp32_geometry_grad;
 
-    _set_cur_cam_indices(bilagrid_cam_indices);
-    engine_max_weight_begin_step(step, max_steps, cfg.densify);
+    if (!prepared) {
+        _set_cur_cam_indices(bilagrid_cam_indices);
+        engine_max_weight_begin_step(step, max_steps, cfg.densify);
+    }
 
     // A tile the mask excludes entirely is read by no term of the loss, so it
     // is left out of the intersections; alpha supervision is the one term that
@@ -219,9 +246,10 @@ static std::map<std::string, float> _engine_step_fwd_bwd_only(
     engine().fwd.kernel_cut = 0.0f;
     // Less the allocator's time: a buffer growing under a finer trial is not
     // what that bin size costs, and counted against it the search flips.
-    engine_bin_tile_observe(
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - step_t0).count() -
-        (DevicePool::global().alloc_seconds() - alloc_t0));
+    if (!prepared)
+        engine_bin_tile_observe(
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - step_t0).count() -
+            (DevicePool::global().alloc_seconds() - alloc_t0));
     _visit_accumulate_camera_stats(primitive);
     return losses;
 }
@@ -264,7 +292,11 @@ static void _engine_step_optim_and_densify(
             if (engine().bilagrid_depth.enabled)  loss_dict["bilagrid_depth_tv"]  = h_tv[1];
             if (engine().bilagrid_normal.enabled) loss_dict["bilagrid_normal_tv"] = h_tv[2];
         }
+#ifdef SS_BACKEND_VULKAN
         tv_readout.issue(tv_buf);
+#else
+        spirula::graph::issue(tv_readout, tv_buf);
+#endif
     }
 
     if (engine().ppisp.enabled) {
@@ -282,7 +314,11 @@ static void _engine_step_optim_and_densify(
             loss_dict["ppisp_reg_color_mean"]      = h_losses[(int)PPISPRegLossIndex::ColorMean];
             loss_dict["ppisp_reg_crf_channel_var"] = h_losses[(int)PPISPRegLossIndex::CRFChannelVariance];
         }
+#ifdef SS_BACKEND_VULKAN
         ppisp_reg_readout.issue(losses_buf);
+#else
+        spirula::graph::issue(ppisp_reg_readout, losses_buf);
+#endif
     }
 
     int num_added = 0;
@@ -337,11 +373,53 @@ std::map<std::string, float> _engine_train_step_after_setup(
                                           cfg.loss.loss_scale_min_pixels);
     }
 
-    auto loss_dict = _engine_step_fwd_bwd_only(
-        step, max_steps, std::move(primitive), sh_degree, packed,
-        bilagrid_cam_indices, cfg);
-
-    _engine_step_optim_and_densify(step, max_steps, cfg, loss_dict);
+    bool prepared = false;
+    std::map<std::string, float> loss_dict;
+    auto train = [&] {
+        loss_dict = _engine_step_fwd_bwd_only(
+            step, max_steps, primitive, sh_degree, packed, bilagrid_cam_indices, cfg, prepared);
+        _engine_step_optim_and_densify(step, max_steps, cfg, loss_dict);
+    };
+#ifndef SS_BACKEND_VULKAN
+    // Keep sampled timing, structural changes and initializations eager.
+    auto& s = engine();
+    const bool graph = spirula::instantgs_options.enabled &&
+        (spirula::instantgs_options.graph || spirula::env_on("INSTANTGS_GRAPH"));
+    const bool compatible = !packed && primitive == "3dgs" && !s.gt.has_mask &&
+        !s.background.enabled && cfg.optim.use_fused_proj_bwd_optim &&
+        !cfg.loss.learned_score && cfg.loss.color_shift_reg_weight <= 0 &&
+        cfg.pca_reg.neighbors == 0 &&
+        !spirula::env_on("BILAGRID_PROFILE") && !spirula::env_on("PROFILE");
+    if (graph && !compatible && step == 0)
+        std::fprintf(stderr, "[instantgs] graph fallback: requires dense, unmasked joint 3dgs\n");
+    const bool initialized = s.optim.initialized && s.optim.fused_state_active && s.v_losses_uploaded &&
+        s.optim.sh_optim_bits == cfg.optim.sh_optim_bits &&
+        s.world.sh_value_bits == cfg.optim.sh_value_bits &&
+        s.optim.non_sh_optim_bits == cfg.optim.non_sh_optim_bits &&
+        s.optim.use_per_splat_bias_correction == cfg.optim.use_per_splat_bias_correction &&
+        (!s.ppisp.enabled || s.ppisp.optim_initialized) &&
+        (!s.bilagrid_rgb.enabled || s.bilagrid_rgb.optim_initialized) &&
+        (!s.bilagrid_depth.enabled || s.bilagrid_depth.optim_initialized) &&
+        (!s.bilagrid_normal.enabled || s.bilagrid_normal.optim_initialized) &&
+        (cfg.optim.lr_projective_depth <= 0 ||
+         (s.projective_centers.data_ptr() && s.projective_state.data_ptr()));
+    if (graph && compatible && initialized && step > 10 && step % 10 != 0 &&
+        (!s.calib_warp.enabled || step != s.calib_warp.start_step) &&
+        (cfg.densify.refine_every <= 0 || step % cfg.densify.refine_every != 0) &&
+        !densify_grows_at(cfg.densify, step - 1, max_steps)) {
+        prepared = true;
+        engine_max_weight_begin_step(step, max_steps, cfg.densify);
+        int64_t actual = 0;
+        if (spirula::graph::submit(step, s.isect_train_count, train, actual)) {
+            s.isect_last_count = s.isect_train_last = actual;
+            s.isect_peak_count = std::max(s.isect_peak_count, actual);
+            s.isect_train_count = std::max(s.isect_train_count, actual);
+            return loss_dict;
+        }
+        _engine_calib_warp_restore_gt();
+    }
+#endif
+    train();
     return loss_dict;
 }
 

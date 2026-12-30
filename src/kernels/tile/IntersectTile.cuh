@@ -40,6 +40,8 @@ struct ProjEllipseView {
     // > 0: x repeats every wrap_x pixels (an equirect panorama), so a splat at
     // the left or right edge is binned on the other side too
     float wrap_x = 0.0f;
+    // Keep approximate tile order and footprint truncation out of evaluation.
+    bool training_3dgs = false;
 };
 
 // The two screen layouts as ellipse views. A 3DGUT row is no ellipse: it is

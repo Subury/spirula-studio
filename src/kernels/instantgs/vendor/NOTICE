@@ -1,0 +1,18 @@
+InstantGS
+Jongyoon Kim and Jungdam Won
+https://github.com/jonggul2/InstantGS
+Source revision e2a14b9df502f1dc5222d28f2b1e26707de389a2
+Apache License, Version 2.0. See LICENSE and CITATION.cff.
+
+This directory contains the original CUDA math, formats, tile traversal,
+and selected training kernels. The Spirula integration extracts the
+raster portions of forward.cu and backward.cu, and the bucket planning
+kernels of binning.cu into buckets.cuh. It omits the original scene
+preprocessor, graph recorder and entropy routines. The launcher,
+CUB maximum reduction, contributor indices, transmittance adjoint,
+contribution statistics and screen gradient layout have been adapted for
+the Spirula training engine.
+The adjacent InstantPairs.cuh and InstantRaster.cu implement the Spirula
+integration, adapting the scheduling rules in pairs.cpp and rasterizer.cpp.
+InstantAdam.cuh and InstantOptimizer.cu adapt the upstream training/adam
+updates for Spirula's calibrated projections, FP32 parameters and batch layout.

@@ -1,0 +1,14 @@
+InstantGS, Jongyoon Kim and Jungdam Won
+https://github.com/jonggul2/InstantGS
+Revision e2a14b9df502f1dc5222d28f2b1e26707de389a2
+Apache License, Version 2.0. See ../vendor/LICENSE and ../vendor/CITATION.cff.
+
+The ig directory contains the upstream CUDA and C++ training core, adapted
+for Spirula. Host buffer ownership, tensor operations and error handling
+use native CUDA. The camera model, structure probes, projection derivative,
+training step, graph operations and overflow replay support per-view
+calibration, PPISP, a per-image warp and a bilateral grid. The rasterizer
+uses a portable maximum operator and optional radial fisheye projection.
+PaperTrainer, PaperSchedule and PaperCameras adapt the upstream Python
+control flow, presets, intrinsics, image pyramid and model initialization
+to C++ and CUDA. The optional library is separate from the default engine.

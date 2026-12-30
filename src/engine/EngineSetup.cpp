@@ -4,6 +4,7 @@
 #include "engine/EngineCommon.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
+#include "engine/InstantGsRgbCache.h"
 
 #include <stdexcept>
 
@@ -116,6 +117,9 @@ static BufferView<4> _upload_gt_rgb(const BufferView<4>& src) {
         return as_view(_hv_to_dt3d_gt<float3>(src, PoolSlot::GtRgb, "rgb"));
     BufferView<4> dev = src;
     dev.data = DevicePool::global().acquire<uint8_t>(PoolSlot::GtRgb, dev.numel());
+#ifndef SS_BACKEND_VULKAN
+    if (spirula::instantgs_rgb::cache.upload(src, dev.data)) return dev;
+#endif
     backend::memcpy_sync(dev.data, src.data, dev.bytes(), backend::MemcpyKind::Auto);
     return dev;
 }

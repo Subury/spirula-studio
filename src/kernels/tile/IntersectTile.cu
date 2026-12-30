@@ -10,6 +10,8 @@ namespace SlangProjectionUtils {
 #include "core/CameraDistortion.cuh"
 #include "core/Common.cuh"
 #include "core/Env.h"
+#include "core/InstantGs.h"
+#include "core/InstantGsGraph.h"
 #include "core/Interpolation.cuh"
 
 #include <cooperative_groups.h>
@@ -354,9 +356,45 @@ inline __device__ int2 seam_row(float2 xy, float3 inv_cov, float wrap_x, int y,
     return int2{s0, s1};
 }
 
+// InstantGS-style key: [batch tile | high bits of ordered depth | projected row].
+// The row travels with the key but is excluded from the stable radix sort.
+struct TileKeyLayout {
+    int id_bits = 0;
+    int tile_shift = 32;
+    int end_bit = 0;  // zero selects the original separate key/value sort
+    float compact = 1.0f;
+
+    static int bits(uint32_t count) {
+        int n = 0;
+        for (uint32_t v = count > 0 ? count - 1 : 0; v; v >>= 1) ++n;
+        return n;
+    }
+
+    static TileKeyLayout choose(uint32_t rows, uint32_t tiles, bool enabled) {
+        if (!enabled) return {};
+        const int ids = bits(rows), grid = bits(tiles);
+        const int depth = std::min(32, 64 - ids - grid);
+        if (depth < 20) return {};
+        return {ids, ids + depth, ids + depth + grid};
+    }
+
+    template<bool key_only>
+    __device__ __forceinline__ void emit(
+        int64_t* keys, int32_t* values, int i, uint64_t tile, uint32_t depth, uint32_t row
+    ) const {
+        if constexpr (key_only) {
+            const uint64_t z = depth >> (32 - (tile_shift - id_bits));
+            keys[i] = static_cast<int64_t>((tile << tile_shift) | (z << id_bits) | row);
+        } else {
+            keys[i] = static_cast<int64_t>((tile << 32) | depth);
+            values[i] = static_cast<int32_t>(row);
+        }
+    }
+};
+
 // Four blocks an SM: at the 127 registers nvcc picks, the exact count took 5.5
 // ms on a 10M-splat fisheye view against 4.2 here (6.6 at six blocks, spilling).
-template<bool is_counting_pass, bool is_ellipse, bool panorama = false>
+template<bool is_counting_pass, bool is_ellipse, bool panorama = false, bool key_only = false>
 __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
     const uint32_t I,  // or 1 in packed mode
     const uint32_t N,  // or nnz in packed mode
@@ -386,7 +424,8 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
     // and the tile the write pass's keys count from.
     const int32_t band_row0,
     const int32_t band_row1,
-    const int64_t key_tile_base
+    const int64_t key_tile_base,
+    const TileKeyLayout layout
 ) {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= I * N) {
@@ -411,8 +450,7 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
             while (cur_idx < max_idx) {
                 int64_t tile_id =
                     max(iid * tile_width * tile_height, key_tile_base) - key_tile_base;
-                isect_ids[cur_idx] = (tile_id << 32) | (int64_t)0xffffffff;
-                flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+                layout.emit<key_only>(isect_ids, flatten_ids, cur_idx, tile_id, 0xffffffffu, idx);
                 ++cur_idx;
             }
         }
@@ -423,7 +461,7 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
     [[maybe_unused]] float3 conic{};
     const int64_t iid_c = (image_ids ? image_ids[idx] : idx / N);
     // An exact footprint that is an ellipse is swept by its covariance.
-    const bool sweep_cov = !is_ellipse && fp.means != nullptr &&
+    bool sweep_cov = !is_ellipse && fp.means != nullptr &&
         footprint_load_ellipse(fp, ellipse, idx, N, iid_c, xy, conic);
     if constexpr (is_ellipse) {
         const float* row = ellipse.data + (int64_t)ellipse.stride * idx;
@@ -434,7 +472,20 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
                        row[ellipse.conic + 2]};
         float reach = __logf(row[ellipse.opac] / ALPHA_THRESHOLD);
         if (ellipse.max_sigma > 0.0f) reach = fminf(reach, ellipse.max_sigma);
-        conic = conic * (0.5f / reach);
+        // Scale the squared footprint, not the splat's opacity or its gradients.
+        // Sweep the resulting covariance so clipped rows outside the ellipse are empty.
+        if (layout.compact < 1.0f && reach > 0.0f) {
+            const float det = conic.x * conic.z - conic.y * conic.y;
+            if (det > 0.0f && conic.x > 0.0f) {
+                const float s = (2.0f * layout.compact * reach) / det;
+                const float3 cov = {s * conic.z, -s * conic.y, s * conic.x};
+                if (cov.x > 0 && cov.z > 0 && isfinite(cov.x) && isfinite(cov.z) && isfinite(cov.y)) {
+                    conic = cov;
+                    sweep_cov = true;
+                }
+            }
+        }
+        if (!sweep_cov) conic = conic * (0.5f / reach);
     }
 
     uint2 tile_min, tile_max;
@@ -442,6 +493,19 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
     tile_min.y = (uint32_t)min(max(0, (int)floorf((ymin + 0.5f) * bt.inv_y)), (int)tile_height);
     tile_max.x = (uint32_t)min(max(0, (int)ceilf((xmax + 0.5f) * bt.inv_x)), (int)tile_width);
     tile_max.y = (uint32_t)min(max(0, (int)ceilf((ymax + 0.5f) * bt.inv_y)), (int)tile_height);
+    if constexpr (is_ellipse) {
+        if (sweep_cov) {
+            const float rx = sqrtf(conic.x), ry = sqrtf(conic.z);
+            tile_min.x = max(tile_min.x, __float2uint_rd(fmaxf(0.f, (xy.x - rx) * bt.inv_x)));
+            tile_min.y = max(tile_min.y, __float2uint_rd(fmaxf(0.f, (xy.y - ry) * bt.inv_y)));
+            tile_max.x = min(tile_max.x, __float2uint_ru(fminf((float)tile_width, fmaxf(0.f, (xy.x + rx) * bt.inv_x))));
+            tile_max.y = min(tile_max.y, __float2uint_ru(fminf((float)tile_height, fmaxf(0.f, (xy.y + ry) * bt.inv_y))));
+            if (tile_min.x >= tile_max.x || tile_min.y >= tile_max.y) {
+                if (is_counting_pass) tiles_per_splat[idx] = 0;
+                return;
+            }
+        }
+    }
     // Choose the sweep direction and save the full block row span before clipping.
     const bool by_rows =
         (tile_max.y-tile_min.y)*bt.ix <= (tile_max.x-tile_min.x)*bt.iy;
@@ -550,8 +614,8 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
                 for (int x = min_x; x < max_x && cur_idx < max_idx; x++) {
                     if (live && !live[(int64_t)y * tile_width + x]) continue;
                     int64_t tile_id = iid * tile_width * tile_height + int64_t(y) * tile_width + int64_t(x);
-                    isect_ids[cur_idx] = ((tile_id - key_tile_base) << 32) | (int64_t)depth_u32;
-                    flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+                    layout.emit<key_only>(isect_ids, flatten_ids, cur_idx,
+                                          tile_id - key_tile_base, depth_u32, idx);
                     ++cur_idx;
                 }
             }
@@ -573,8 +637,8 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
                 for (int y = min_y; y < max_y && cur_idx < max_idx; y++) {
                     if (live && !live[(int64_t)y * tile_width + x]) continue;
                     int64_t tile_id = iid * tile_width * tile_height + int64_t(y) * tile_width + int64_t(x);
-                    isect_ids[cur_idx] = ((tile_id - key_tile_base) << 32) | (int64_t)depth_u32;
-                    flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+                    layout.emit<key_only>(isect_ids, flatten_ids, cur_idx,
+                                          tile_id - key_tile_base, depth_u32, idx);
                     ++cur_idx;
                 }
             }
@@ -585,8 +649,8 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
                 for (int x = s.x; x < s.y && cur_idx < max_idx; x++) {
                     if (live && !live[(int64_t)y * tile_width + x]) continue;
                     int64_t tile_id = iid * tile_width * tile_height + int64_t(y) * tile_width + int64_t(x);
-                    isect_ids[cur_idx] = ((tile_id - key_tile_base) << 32) | (int64_t)depth_u32;
-                    flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+                    layout.emit<key_only>(isect_ids, flatten_ids, cur_idx,
+                                          tile_id - key_tile_base, depth_u32, idx);
                     ++cur_idx;
                 }
             }
@@ -598,8 +662,8 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
             const int b = __ffs(m) - 1;
             const int64_t x = (int)tile_min.x + b % bw, y = (int)tile_min.y + b / bw;
             int64_t tile_id = iid * tile_width * tile_height + y * tile_width + x;
-            isect_ids[cur_idx] = ((tile_id - key_tile_base) << 32) | (int64_t)depth_u32;
-            flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+            layout.emit<key_only>(isect_ids, flatten_ids, cur_idx,
+                                  tile_id - key_tile_base, depth_u32, idx);
             ++cur_idx;
         }
     }
@@ -622,8 +686,8 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
                             fs, fp, tile_quads, tile_width, bt, x, y) == 0)
                         continue;
                     int64_t tile_id = iid * tile_width * tile_height + int64_t(y) * tile_width + int64_t(x);
-                    isect_ids[cur_idx] = ((tile_id - key_tile_base) << 32) | (int64_t)depth_u32;
-                    flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+                    layout.emit<key_only>(isect_ids, flatten_ids, cur_idx,
+                                          tile_id - key_tile_base, depth_u32, idx);
                     ++cur_idx;
                 }
             }
@@ -635,8 +699,8 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
                 if (cur_idx >= max_idx) break;
                 if (live && !live[(int64_t)i * tile_width + j]) continue;
                 int64_t tile_id = iid * tile_width * tile_height + i * tile_width + j;
-                isect_ids[cur_idx] = ((tile_id - key_tile_base) << 32) | (int64_t)depth_u32;
-                flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+                layout.emit<key_only>(isect_ids, flatten_ids, cur_idx,
+                                      tile_id - key_tile_base, depth_u32, idx);
                 ++cur_idx;
             }
         }
@@ -645,25 +709,36 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
     while (cur_idx < max_idx) {
         int64_t tile_id =
             max(iid * tile_width * tile_height, key_tile_base) - key_tile_base;
-        isect_ids[cur_idx] = (tile_id << 32) | (int64_t)0xffffffff;
-        flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+        layout.emit<key_only>(isect_ids, flatten_ids, cur_idx, tile_id, 0xffffffffu, idx);
         ++cur_idx;
     }
 }
 
 
 
+// The radix sort is stable, so even a valid all-ones sort field precedes the pad.
+__global__ void pad_graph_keys(
+    uint64_t* keys, uint32_t capacity, const int64_t* device_total
+) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < capacity && idx >= *device_total)
+        keys[idx] = UINT64_MAX;
+}
+
 // Offsets of a band's tiles, whose sorted keys count tiles from the band's
 // first and whose pairs start at isect_base in the whole list. n_isects == 0:
 // launched with one thread, which fills every offset with isect_base.
 __global__ void intersect_offset_kernel(
-    const uint32_t n_isects,
+    uint32_t n_isects,
     const int64_t *__restrict__ isect_ids,
     const uint32_t n_offsets,
     const uint32_t isect_base,
-    int32_t *__restrict__ offsets // [n_offsets]
+    int32_t *__restrict__ offsets, // [n_offsets]
+    TileKeyLayout layout, int32_t *__restrict__ packed_rows,
+    const int64_t* device_total = nullptr
 ) {
     uint32_t idx = cg::this_grid().thread_rank();
+    if (device_total) n_isects = (uint32_t)*device_total;
     if (n_isects == 0) {
         if (idx == 0)
             for (uint32_t i = 0; i < n_offsets; ++i)
@@ -673,7 +748,10 @@ __global__ void intersect_offset_kernel(
     if (idx >= n_isects)
         return;
 
-    int64_t tile_id = isect_ids[idx] >> 32;
+    const uint64_t key = (uint64_t)isect_ids[idx];
+    if (packed_rows)
+        packed_rows[idx] = static_cast<int32_t>(key & ((1ull << layout.id_bits) - 1));
+    const uint32_t tile_id = (uint32_t)(key >> layout.tile_shift);
 
     if (idx == 0) {
         // write out the offsets until the first valid tile (inclusive)
@@ -689,7 +767,7 @@ __global__ void intersect_offset_kernel(
     if (idx > 0) {
         // visit the current and previous isect_id and check if the (bid, cid,
         // tile_id) tuple changes.
-        int64_t tile_id_prev = isect_ids[idx - 1] >> 32;
+        const uint32_t tile_id_prev = (uint32_t)((uint64_t)isect_ids[idx - 1] >> layout.tile_shift);
         if (tile_id_prev == tile_id)
             return;
 
@@ -880,6 +958,11 @@ std::tuple<
     // depths is [*N] float32 (numel = N or nnz); aabb is a [*N] packed box,
     // so either would do, but depths is what the non-packed shape agrees on.
     const int64_t total_count64 = depths.numel();
+    const int32_t capacity = spirula::graph::capacity();
+    if (capacity && (packed || !ellipse.training_3dgs || ellipse.by_tile_only || footprint.means ||
+                     !I || !image_width || !image_height || image_width > 32767 || image_height > 32767 ||
+                     total_count64 < 0 || total_count64 > INT32_MAX || total_count64 % I != 0))
+        spirula::graph::unsupported("fixed tile sort requires dense 3dgs training");
     if (total_count64 > 0x7fffffffLL)
         throw std::runtime_error(
             "tile intersect: " + std::to_string(total_count64) +
@@ -938,8 +1021,21 @@ std::tuple<
     uint32_t tile_width = 0, tile_height = 0, n_tiles = 0;
     const int32_t* active = tile_active;
     DeviceVector<int32_t> tiles_per_splat, tile_masks;
-    DeviceVector<int64_t> isect_ids_a, isect_ids_b;
+    DeviceVector<int64_t> isect_ids_a, isect_ids_b, isect_total;
     DeviceVector<int32_t> flatten_alt;
+    TileKeyLayout layout;
+    const bool training = ellipse.training_3dgs && !ellipse.by_tile_only;
+    const bool want_keys = training && spirula::instantgs_on("INSTANTGS_SORT");
+    float compact = 1.f;
+    if (training && by_ellipse && ellipse.wrap_x == 0.f && ellipse.xy >= 0) {
+        compact = spirula::instantgs_options.compact;
+        if (const char* value = spirula::env("INSTANTGS_COMPACT")) {
+            char* end = nullptr;
+            compact = std::strtof(value, &end);
+            if (*end || !(compact >= 0.25f && compact <= 1.f))
+                throw std::invalid_argument("SS_INSTANTGS_COMPACT must be in [0.25, 1]");
+        }
+    }
 
     // Tiles each splat touches in rows [row0, row1), and their exact total.
     auto count_rows = [&](int32_t row0, int32_t row1) -> int64_t {
@@ -968,25 +1064,31 @@ std::tuple<
             active,
             tiles_per_splat.data_ptr(),
             exact ? (uint32_t*)tile_masks.data_ptr() : nullptr,
-            nullptr, nullptr, 0, bt, row0, row1, 0
+            nullptr, nullptr, 0, bt, row0, row1, 0, layout
         );
         CHECK_DEVICE_ERROR(cudaGetLastError());
 
         /* Exact total, reduced in int64: the int32 scan below wraps silently
            past 2^31, and past 2^32 it wraps back to a plausible positive that
            would size the key buffers and send the write pass off the end. */
-        int64_t n = 0;
-        if (total_count > 0) {
-            DeviceVector<int64_t> isect_total;
-            isect_total.resize(PoolSlot::IsectTotal, 1);
+        if (!total_count && !capacity) return 0;
+        // IsectTotal lives outside the phase arena and survives through offset extraction.
+        isect_total.resize(PoolSlot::IsectTotal, 1);
+        if (total_count) {
             thrust::transform_iterator<WidenToI64, const int32_t*, int64_t>
                 widened(tiles_per_splat.data_ptr(), WidenToI64{});
             CUB_WRAPPER(cub::DeviceReduce::Sum, widened, isect_total.data_ptr(),
                         (int)total_count);
             CHECK_DEVICE_ERROR(cudaGetLastError());
-            cudaMemcpy(&n, isect_total.data_ptr(), sizeof(int64_t),
-                       cudaMemcpyDeviceToHost);
+        } else {
+            CHECK_DEVICE_ERROR(cudaMemsetAsync(isect_total.data_ptr(), 0, sizeof(int64_t)));
         }
+        if (capacity) {
+            spirula::graph::guard_pairs(isect_total.data_ptr());
+            return capacity;
+        }
+        int64_t n = 0;
+        cudaMemcpy(&n, isect_total.data_ptr(), sizeof(int64_t), cudaMemcpyDeviceToHost);
         return n;
     };
 
@@ -998,20 +1100,33 @@ std::tuple<
     int bands = 1;
     size_t isect_reserve = 0;
     for (;;) {
+        bt = bin_tile(macro_log2);
+        tile_width = _CEIL_DIV(image_width, (uint32_t)bt.ix);
+        tile_height = _CEIL_DIV(image_height, (uint32_t)bt.iy);
+        if (capacity && (uint64_t)tile_width * tile_height * I > INT32_MAX)
+            spirula::graph::unsupported("fixed tile grid exceeds int32");
+        n_tiles = intersect_check_tile_count(tile_width, tile_height, I);
+        layout = TileKeyLayout::choose(total_count, n_tiles, want_keys);
+        layout.compact = compact;
+        rows = (int32_t)(I * tile_height);
+        if (capacity) {
+            if (!layout.end_bit || intersect_band_count(capacity, total_count, rows) != 1)
+                spirula::graph::unsupported("fixed tile sort requires single-band SortKeys");
+            const size_t keys_span = sizeof(uint64_t) * (size_t)capacity;
+            isect_reserve = DevicePool::arena_span({count_span, keys_span, keys_span});
+        }
         // Opens the tile-intersect phase, whose buffers share the arena with
         // the raster backward (POOL_ALIAS_TABLE, core/PoolSlots.h). Re-opened
         // per attempt: an arena slot may be acquired only once per phase.
         pool_begin_phase(PoolPhase::TileIsect,
                          isect_reserve ? isect_reserve
                                        : DevicePool::arena_span({count_span, count_span}));
-        bt = bin_tile(macro_log2);
-        tile_width = _CEIL_DIV(image_width, (uint32_t)bt.ix);
-        tile_height = _CEIL_DIV(image_height, (uint32_t)bt.iy);
-        n_tiles = intersect_check_tile_count(tile_width, tile_height, I);
-        rows = (int32_t)(I * tile_height);
-
         if (exact) build_tile_quads(tile_width, tile_height);
         n_isects64 = count_rows(0, rows);
+        if (capacity) {
+            n_isects = capacity;
+            break;
+        }
         if (intersect_should_coarsen(n_isects64, macro_log2)) {
             // tile_active was built for the old tile grid; dropping it only
             // costs the skipped-tile optimization for this step, and the next
@@ -1028,7 +1143,7 @@ std::tuple<
         // than overflow into buffers beside the old arena (core/Tensor.h).
         const size_t isect_span = DevicePool::arena_span(
             {count_span, count_span, 8 * (size_t)n_isects, 8 * (size_t)n_isects,
-             4 * (size_t)n_isects});
+             layout.end_bit ? 0 : 4 * (size_t)n_isects});
         if (!DevicePool::global().phase_reserve(isect_span) && isect_reserve == 0) {
             isect_reserve = isect_span;
             continue;
@@ -1044,14 +1159,28 @@ std::tuple<
     }();
 
     DeviceTensor3D<int32_t> offsets_out;
-    offsets_out.resize(PoolSlot::IsectOffsets, I, tile_height, tile_width);
+    if (capacity) {
+        auto* offsets = DevicePool::global().acquire<int32_t>(PoolSlot::IsectOffsets, (size_t)n_tiles + 1);
+        offsets_out = DeviceTensor3D<int32_t>(offsets, I, tile_height, tile_width);
+    } else {
+        offsets_out.resize(PoolSlot::IsectOffsets, I, tile_height, tile_width);
+    }
     if (n_isects == 0) {
         offsets_out.zero();
         return std::make_tuple(DeviceVector<int64_t>{}, DeviceVector<int32_t>{}, offsets_out);
     }
-    if (log_isects)
+    if (log_isects && !capacity)
         std::fprintf(stderr, "[isects] %lld pairs, %s\n", (long long)n_isects,
                      tile_active ? "masked tiles skipped" : "every tile");
+    if ((want_keys || compact < 1.f) && spirula::env_on("INSTANTGS_TRACE")) {
+        static thread_local bool reported = false;
+        if (!reported) {
+            std::fprintf(stderr, "[instantgs] %s, %u views, %d depth bits, %d %s, compact=%g\n",
+                         layout.end_bit ? "SortKeys" : "SortPairs", I,
+                         layout.tile_shift - layout.id_bits, n_isects, capacity ? "capacity" : "pairs", compact);
+            reported = true;
+        }
+    }
     // The one list the raster keeps; every band sorts into its own stretch.
     DeviceVector<int32_t> flatten_ids;
     flatten_ids.resize(PoolSlot::IsectFlatA, n_isects);
@@ -1061,16 +1190,19 @@ std::tuple<
     auto sort_rows = [&](int32_t row0, int32_t row1, uint32_t tile0,
                          uint32_t n_offsets, int32_t base, int32_t n) {
         /* Inclusive prefix sum -> cumulative tile counts, in place */
-        CUB_WRAPPER(cub::DeviceScan::InclusiveSum,
-            tiles_per_splat.data_ptr(), tiles_per_splat.data_ptr(),
-            (int)total_count);
-        CHECK_DEVICE_ERROR(cudaGetLastError());
+        if (total_count) {
+            CUB_WRAPPER(cub::DeviceScan::InclusiveSum,
+                tiles_per_splat.data_ptr(), tiles_per_splat.data_ptr(),
+                (int)total_count);
+            CHECK_DEVICE_ERROR(cudaGetLastError());
+        }
         isect_ids_a.resize(PoolSlot::IsectIdsA, n);
         isect_ids_b.resize(PoolSlot::IsectIdsB, n);
-        flatten_alt.resize(PoolSlot::IsectFlatB, n);
+        const bool keys_only = layout.end_bit != 0;
+        if (!keys_only) flatten_alt.resize(PoolSlot::IsectFlatB, n);
 
         int tile_n_bits = 0;
-        while ((1U << tile_n_bits) <= n_offsets) ++tile_n_bits;
+        while ((1ull << tile_n_bits) <= n_offsets) ++tile_n_bits;
         const int end_bit = 32 + tile_n_bits;
         const int begin_bit = ellipse.by_tile_only ? 32 : 0;
         // CUB swaps the buffers once per pass and its pass count follows the
@@ -1084,12 +1216,14 @@ std::tuple<
         cub::DoubleBuffer<int32_t> d_values(odd ? flatten_alt.data_ptr() : out,
                                             odd ? out : flatten_alt.data_ptr());
 
-        (by_ellipse ?
-            intersect_tile_kernel<false, true> :
-         panorama ?
-            intersect_tile_kernel<false, false, true> :
-            intersect_tile_kernel<false, false>
-        )<<<_LAUNCH_ARGS_1D(I*N, 256)>>>(
+        auto emit = keys_only
+            ? (by_ellipse ? intersect_tile_kernel<false, true, false, true>
+                          : panorama ? intersect_tile_kernel<false, false, true, true>
+                                     : intersect_tile_kernel<false, false, false, true>)
+            : (by_ellipse ? intersect_tile_kernel<false, true>
+                          : panorama ? intersect_tile_kernel<false, false, true>
+                                     : intersect_tile_kernel<false, false>);
+        emit<<<_LAUNCH_ARGS_1D(I*N, 256)>>>(
             packed ? 1 : I, N,
             image_ids != nullptr ? image_ids->data_ptr() : nullptr,
             intrins.data_ptr(),
@@ -1104,25 +1238,42 @@ std::tuple<
             nullptr,
             exact ? (uint32_t*)tile_masks.data_ptr() : nullptr,
             d_keys.Current(),
-            d_values.Current(),
-            n, bt, row0, row1, (int64_t)tile0
+            keys_only ? nullptr : d_values.Current(),
+            n, bt, row0, row1, (int64_t)tile0, layout
         );
         CHECK_DEVICE_ERROR(cudaGetLastError());
 
-        /* Sort by (tile_id << 32 | depth) key */
-        CUB_WRAPPER(cub::DeviceRadixSort::SortPairs,
-            d_keys, d_values, n, begin_bit, end_bit);
-        CHECK_DEVICE_ERROR(cudaGetLastError());
-        if (d_values.Current() != out) {
-            cudaMemcpy(out, d_values.Current(), (size_t)n * sizeof(int32_t),
-                       cudaMemcpyDeviceToDevice);
-            swaps[sorted_bits] = odd ? 0 : 1;
+        if (keys_only) {
+            // Bit 63 may belong to the tile. Signed radix sorting would swap the halves.
+            cub::DoubleBuffer<uint64_t> keys(
+                reinterpret_cast<uint64_t*>(isect_ids_a.data_ptr()),
+                reinterpret_cast<uint64_t*>(isect_ids_b.data_ptr()));
+            if (capacity) {
+                pad_graph_keys<<<_LAUNCH_ARGS_1D((uint32_t)n, 256)>>>(
+                    keys.Current(), (uint32_t)n, isect_total.data_ptr());
+                CHECK_DEVICE_ERROR(cudaGetLastError());
+            }
+            CUB_WRAPPER(cub::DeviceRadixSort::SortKeys,
+                keys, n, layout.id_bits, layout.end_bit);
+            CHECK_DEVICE_ERROR(cudaGetLastError());
+            d_keys.selector = keys.selector;
+        } else {
+            CUB_WRAPPER(cub::DeviceRadixSort::SortPairs,
+                d_keys, d_values, n, begin_bit, end_bit);
+            CHECK_DEVICE_ERROR(cudaGetLastError());
+            if (d_values.Current() != out) {
+                cudaMemcpy(out, d_values.Current(), (size_t)n * sizeof(int32_t),
+                           cudaMemcpyDeviceToDevice);
+                swaps[sorted_bits] = odd ? 0 : 1;
+            }
         }
 
         /* Compute per-tile start offsets */
-        intersect_offset_kernel<<<_LAUNCH_ARGS_1D(n, 256)>>>(
-            n, d_keys.Current(), n_offsets, (uint32_t)base,
-            offsets_out.data_ptr() + tile0
+        // The extra offset closes the final tile at the real count, including zero.
+        intersect_offset_kernel<<<_LAUNCH_ARGS_1D((uint32_t)n, 256)>>>(
+            n, d_keys.Current(), n_offsets + (capacity ? 1u : 0u), (uint32_t)base,
+            offsets_out.data_ptr() + tile0, layout, keys_only ? out : nullptr,
+            capacity ? isect_total.data_ptr() : nullptr
         );
         CHECK_DEVICE_ERROR(cudaGetLastError());
     };
@@ -1135,7 +1286,8 @@ std::tuple<
     /* One band of rows at a time: count, sort into its stretch of the list. */
     const int64_t share = ((int64_t)n_isects + bands - 1) / bands;
     size_t reserve = DevicePool::arena_span(
-        {count_span, count_span, 8 * (size_t)share, 8 * (size_t)share, 4 * (size_t)share});
+        {count_span, count_span, 8 * (size_t)share, 8 * (size_t)share,
+         layout.end_bit ? 0 : 4 * (size_t)share});
     int32_t row = 0, base = 0;
     uint32_t tile0 = 0;
     double density = (double)n_isects / (double)rows;
@@ -1151,7 +1303,8 @@ std::tuple<
                 continue;
             }
             const size_t span = DevicePool::arena_span(
-                {count_span, count_span, 8 * (size_t)n, 8 * (size_t)n, 4 * (size_t)n});
+                {count_span, count_span, 8 * (size_t)n, 8 * (size_t)n,
+                 layout.end_bit ? 0 : 4 * (size_t)n});
             if (!DevicePool::global().phase_reserve(span) && !reserved) {
                 reserve = span;
                 reserved = true;
@@ -1168,7 +1321,8 @@ std::tuple<
             sort_rows(row, row + take, tile0, n_offsets, base, (int32_t)n);
         } else if (last) {
             intersect_offset_kernel<<<1, 1>>>(
-                0, nullptr, n_offsets, (uint32_t)base, offsets_out.data_ptr() + tile0);
+                0, nullptr, n_offsets, (uint32_t)base, offsets_out.data_ptr() + tile0,
+                TileKeyLayout{}, nullptr);
             CHECK_DEVICE_ERROR(cudaGetLastError());
         }
         // An empty band's tiles wait for the next one, whose keys reach back.

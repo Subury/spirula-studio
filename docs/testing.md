@@ -45,6 +45,13 @@ modes help identify which bound caused a failure (docs/notes/footprint.md).
 `calib_warp_edge_mask` checks that no loss term reads the strip the calibration
 warp pulls in from past the photo's edge, and that the compare view marks it,
 with and without masks.
+`fpbo_passes_parity` and `merged_split_step` hold `gpu_kernels instant`
+(docs/notes/merged-split-step.md) to the unsplit fused step: the first the
+kernels alone, one update from passes kept camera by camera against one over a
+single packed list; the second whole training steps, images of mixed size, and
+the fallback once a step keeps more than it may. Both skip themselves on
+Vulkan, which has no such kernels yet.
+
 `missing_depth_supervision` is self-checking on both backends: missing and
 all-zero reference depth must give zero depth loss and gradients, while valid
 depth must retain finite supervision. It covers masks, multiple scales and

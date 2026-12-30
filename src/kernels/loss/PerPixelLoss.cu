@@ -1,10 +1,13 @@
 #include "kernels/loss/PerPixelLoss.cuh"
+#include "core/InstantGs.h"
+#include "core/InstantGsGraph.h"
 #include "kernels/loss/FusedSSIM.cuh"
 #include "core/Interpolation.cuh"
 #include "kernels/densify/Densify.cuh"  // canny_edge_filter_tensor
 
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+#include <cstdio>
 namespace cg = cooperative_groups;
 
 #include "generated/slang.cuh"
@@ -1049,6 +1052,16 @@ __global__ void avg_pool_upsample_float_kernel(
 }
 
 
+// EngineLoss owns a fixed adjoint vector (RGB 1, PSNR 0). Custom adjoints
+// may need the global MSE before starting the RGB backward pass. Check the
+// live pool slot without reading the vector back or allocating another one.
+static bool _engine_loss_adjoints(const DeviceVector<float>& v_losses) {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+    return DevicePool::global().lookup(PoolSlot::EngVLosses, kSubMain, ptr, bytes) &&
+           ptr == v_losses.data_ptr() && bytes == (size_t)LossIndex::length * sizeof(float);
+}
+
 /*[AutoHeaderGeneratorExport]*/
 LossValues compute_multi_scale_per_pixel_losses(
     int num_loss_scales,
@@ -1240,6 +1253,35 @@ LossValues compute_multi_scale_per_pixel_losses(
     cudaMemset(total_losses_ptr, 0, (uint)LossIndex::length * sizeof(float));
 
     float ssim_val = 0.0f, delta_e = 0.0f, flip_val = 0.0f;
+    static AsyncReadout<float> ssim_readout(1);
+
+    // PPISP has already transformed render_rgb. Calibration can change the
+    // reference from U8 to F16, but a warp without a mask is still RGB-only.
+    const auto weight = [&](LossWeightIndex i) { return loss_weights_0[(int)i]; };
+    const auto& grad_rgb = grads_v.v_render_rgb;
+    const bool fused_rgb_ssim =
+        spirula::env_on("INSTANTGS_FUSED_LOSS") &&
+        (!spirula::env("INSTANTGS_SSIM") || spirula::env_on("INSTANTGS_SSIM")) &&
+        num_loss_scales == 1 && _ssim && !_ssim_bt && saturation_threshold <= 0.f &&
+        !has_mask && !ref_alpha.data_ptr() && !camera_indices.data_ptr() &&
+        (_mode == DensifyLossMapMode::None || _ssim_mode != (int)SsimLossMapMode::SsimNone) &&
+        _has(render_rgb) && _has(ref_rgb) && B > 0 && H > 0 && W > 0 && s[3] == 3 &&
+        ref_rgb.shape == s && (render_rgb.elem_size == 2 || render_rgb.elem_size == 4) &&
+        (ref_rgb.elem_size == 1 || ref_rgb.elem_size == 2 || ref_rgb.elem_size == 4) &&
+        needs_input_grad.size() >= 8 && needs_input_grad[0] && !needs_input_grad[1] &&
+        _has(grad_rgb) && grad_rgb.shape == s && grad_rgb.data != render_rgb.data &&
+        grad_rgb.data != ref_rgb.data && !_has(grads_v.v_ref_rgb) &&
+        (!_has(loss_map_v) || (loss_map_v.shape[0] == B && loss_map_v.shape[1] == H &&
+                              loss_map_v.shape[2] == W && loss_map_v.data != render_rgb.data &&
+                              loss_map_v.data != ref_rgb.data && loss_map_v.data != grad_rgb.data)) &&
+        !render_depth.data_ptr() && !ref_depth.data_ptr() && !render_normal.data_ptr() &&
+        !depth_normal.data_ptr() && !ref_normal.data_ptr() && !rgb_dist.data_ptr() &&
+        !depth_dist.data_ptr() && !normal_dist.data_ptr() &&
+        !median_depth.data_ptr() && !median_normal.data_ptr() &&
+        weight(LossWeightIndex::YSupL1) == 0 && weight(LossWeightIndex::YSupL2) == 0 &&
+        weight(LossWeightIndex::USupL2) == 0 && weight(LossWeightIndex::VSupL2) == 0 &&
+        weight(LossWeightIndex::AlphaReg) == 0 && weight(LossWeightIndex::AlphaSup) == 0 &&
+        weight(LossWeightIndex::AlphaSupUnder) == 0 && _engine_loss_adjoints(v_losses);
 
     for (int scale = 0; scale < num_loss_scales; ++scale) {
         const auto& ss = render_rgb_s[scale].shape;
@@ -1250,6 +1292,29 @@ LossValues compute_multi_scale_per_pixel_losses(
         float* raw_losses_ptr = DevicePool::global().acquire<float>(
             PoolSlot::PplRawLosses, (size_t)(num_train_images+1) * (uint)RawLossIndex::length);
         cudaMemset(raw_losses_ptr, 0, (size_t)(num_train_images+1) * (uint)RawLossIndex::length * sizeof(float));
+
+        if (fused_rgb_ssim) {
+            static thread_local bool reported = false;
+            if (!reported && spirula::env_on("INSTANTGS_TRACE")) {
+                std::fprintf(stderr, "[instantgs] fused RGB + 3x3 SSIM\n");
+                reported = true;
+            }
+            // No alpha term. The raster backward still consumes this adjoint.
+            const auto& grad_Ts = grads_v.v_render_Ts;
+            if (needs_input_grad[7] && render_Ts.data_ptr() && _has(grad_Ts))
+                CHECK_DEVICE_ERROR(cudaMemsetAsync(grad_Ts.data, 0, grad_Ts.bytes()));
+            ssim_val = instantgs_fused_rgb_ssim_async(
+                render_rgb, ref_rgb, weight(LossWeightIndex::RgbSupL1),
+                weight(LossWeightIndex::RgbSupL2), -w_ssim, grad_rgb, loss_map_v,
+                _per_pixel_write, _map_w, _ssim_mode, raw_losses_ptr, ssim_readout);
+            // One scale: reduce straight into the shared async readout buffer.
+            per_pixel_losses_reduce_forward_kernel<<<_LAUNCH_ARGS_1D(num_train_images+1, WARP_SIZE)>>>(
+                num_train_images, raw_losses_ptr, loss_weights, total_losses_ptr);
+            CHECK_DEVICE_ERROR(cudaGetLastError());
+            if (_nms && _has(loss_map_v))
+                _loss_map_nms_inplace(loss_map_v, "ppl.nms.s0", nms_falloff);
+            continue;
+        }
 
         float* losses_ptr = DevicePool::global().acquire<float>(
             PoolSlot::PplLosses, (uint)LossIndex::length);
@@ -1355,7 +1420,6 @@ LossValues compute_multi_scale_per_pixel_losses(
 
         // The perceptual term (fused forward+backward). At scale 0 its scalar
         // goes through an async readout, for display without a host sync.
-        static AsyncReadout<float> ssim_readout(1);
         static AsyncReadout<float> scielab_readout(1);
         static AsyncReadout<float> flip_readout(1);
         // A map-only SSIM pass stays plain: only the trained term tolerates blur.
@@ -1559,6 +1623,6 @@ LossValues compute_multi_scale_per_pixel_losses(
     out.ssim = ssim_val;
     out.delta_e = delta_e;
     out.flip = flip_val;
-    losses_readout.issue(total_losses_ptr);
+    spirula::graph::issue(losses_readout, total_losses_ptr);
     return out;
 }

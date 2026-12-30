@@ -7,6 +7,10 @@
 #include "engine/EngineCommon.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
+#ifndef SS_BACKEND_VULKAN
+#include "engine/InstantGsOptim.h"
+#include "engine/InstantGsRaster.h"
+#endif
 
 #include <algorithm>
 #include <stdexcept>
@@ -205,6 +209,12 @@ static void _ensure_optim_state(int sh_optim_bits, int sh_value_bits,
     bool quantize_sh_value = (sh_value_bits != 32);
     bool quantize_non_sh = (non_sh_optim_bits != 32);
     bool fused = engine().optim.use_fused_proj_bwd_optim;
+#ifndef SS_BACKEND_VULKAN
+    const bool sparse_adam = fused && !quantize_non_sh && !quantize_sh &&
+                             spirula::instantgs_optim::requested();
+#else
+    constexpr bool sparse_adam = false;
+#endif
     // Non-FPBO + value-quant: requires BOTH optim-state quant AND value quant
     // to be active (the kernel is a doubly-quantized Adam step that reads /
     // writes through both codecs in lockstep, indexed per cell-block). Plain
@@ -261,7 +271,7 @@ static void _ensure_optim_state(int sh_optim_bits, int sh_value_bits,
     // g1 (exp_avg) / g2 (exp_avg_sq): FP32 buffers per attribute. When
     // non_sh_optim_bits != 32 the canonical store is the per-attribute
     // QuantizedAdamState packed buffer below; free the fp32 buffers then.
-    if (!quantize_non_sh) {
+    if (!quantize_non_sh && !sparse_adam) {
         engine().optim.g1_means.resize       (PoolSlot::EngG1Means,       N);
         engine().optim.g1_quats.resize       (PoolSlot::EngG1Quats,       N);
         engine().optim.g1_scales.resize      (PoolSlot::EngG1Scales,      N);
@@ -294,11 +304,17 @@ static void _ensure_optim_state(int sh_optim_bits, int sh_value_bits,
         engine().optim.g2_opacities   = DeviceVector<float>();
         engine().optim.g2_features_dc = DeviceVector<float3>();
     }
-    if (!quantize_sh)
+    // The relocation cost reads opacity variance even with packed InstantGS moments.
+    if (sparse_adam) {
+        engine().optim.g2_opacities.resize(PoolSlot::EngG2Opacities, N);
+        DevicePool::global().free(PoolSlot::EngG1FeaturesSh);
+        DevicePool::global().free(PoolSlot::EngG2FeaturesSh);
+    }
+    if (!quantize_sh && !sparse_adam)
         engine().optim.g1_features_sh.resize(PoolSlot::EngG1FeaturesSh, N, K);
     else
         engine().optim.g1_features_sh = DeviceTensor2D<float3>();
-    if (!quantize_sh)
+    if (!quantize_sh && !sparse_adam)
         engine().optim.g2_features_sh.resize(PoolSlot::EngG2FeaturesSh, N, K);
     else
         engine().optim.g2_features_sh = DeviceTensor2D<float3>();
@@ -408,7 +424,9 @@ static void _ensure_optim_state(int sh_optim_bits, int sh_value_bits,
     // (u=0, log_s=0) -> (g1=0, g2=0) fixed point makes zeroing the packed
     // bytes a valid init (no encode pass needed); bounds get re-reduced on
     // the first FPBO step.
-    if (!quantize_non_sh) {
+    if (sparse_adam) {
+        engine().optim.g2_opacities.zero();
+    } else if (!quantize_non_sh) {
         engine().optim.g1_means.zero();       engine().optim.g2_means.zero();
         engine().optim.g1_quats.zero();       engine().optim.g2_quats.zero();
         engine().optim.g1_scales.zero();      engine().optim.g2_scales.zero();
@@ -425,7 +443,7 @@ static void _ensure_optim_state(int sh_optim_bits, int sh_value_bits,
         engine().optim.sh_quant_state.zero();
     } else if (quantize_sh && fused) {
         engine().optim.sh_quant_state_fpbo.zero();
-    } else {
+    } else if (!sparse_adam) {
         engine().optim.g1_features_sh.zero();
         engine().optim.g2_features_sh.zero();
     }
@@ -575,8 +593,8 @@ void engine_observe_projective_depth() {
         depth.angular_bound = bound;
     }
     bool gut = engine_primitive_eval3d(s.primitive);
-    int stride = gut ? SCRG_STRIDE : SCR2_STRIDE;
-    int offset = gut ? SCRG_OPAC : SCR2_OPAC;
+    const int stride = (int)s.fwd.v_splats_s[0].cols();
+    const int offset = stride == 1 ? 0 : gut ? SCRG_OPAC : SCR2_OPAC;
     int64_t count = s.packed ? s.fwd.gaussian_ids.size()
         : s.cur_num_splats*s.bilagrid_cur_cam_indices.size();
     projective_depth_observe_tensor(count,s.cur_num_splats,s.packed,
@@ -594,6 +612,40 @@ void engine_fused_proj_bwd_optim_step(int step, const OptimConfig& cfg) {
         throw std::runtime_error(
             "engine_fused_proj_bwd_optim_step: v_splats_s not stashed; "
             "engine_compute_loss_backward must run first");
+
+#ifndef SS_BACKEND_VULKAN
+    if (engine().fwd.v_splats_s[0].cols() == 1) {
+        auto& s = engine();
+        const auto& cam = s.camera;
+        auto& opt = s.optim;
+        auto& w = s.world;
+        if (s.fwd.macro_log2 != spirula::instantgs_raster::kCustomBins ||
+            !spirula::instantgs_optim::requested() || !opt.bias_correction_steps.data_ptr())
+            throw std::logic_error("InstantGS optimizer requires a matching raster backward");
+        increment_int32_inplace(opt.bias_correction_steps, s.max_num_splats);
+        if (cfg.write_densify_world_grad_score)
+            s.fwd.world_grad_score.resize(PoolSlot::EngDensifyWorldGradScore, s.max_num_splats);
+        else
+            s.fwd.world_grad_score = DeviceVector<float>();
+
+        spirula::instantgs_optim::update({
+            cam.num, (int)N, (int)s.max_num_splats, cam.width, cam.height,
+            s.sh_degree, s.num_sh, step + 1,
+            {w.means.data_ptr(), w.quats.data_ptr(), w.scales.data_ptr(),
+             w.opacities.data_ptr(), w.features_dc.data_ptr(), w.features_sh.data_ptr()},
+            {opt.g1_means.data_ptr(), opt.g1_quats.data_ptr(), opt.g1_scales.data_ptr(),
+             opt.g1_opacities.data_ptr(), opt.g1_features_dc.data_ptr(), opt.g1_features_sh.data_ptr()},
+            {opt.g2_means.data_ptr(), opt.g2_quats.data_ptr(), opt.g2_scales.data_ptr(),
+             opt.g2_opacities.data_ptr(), opt.g2_features_dc.data_ptr(), opt.g2_features_sh.data_ptr()},
+            {}, s.fwd.aabb.data_ptr(), s.fwd.splats_s[0].data_ptr(),
+            cam.viewmats.data_ptr(), cam.intrins.data_ptr(), cam.model, cam.distortion,
+            cam.dist_coeffs.data_ptr(), opt.radii.data_ptr(), opt.bias_correction_steps.data_ptr(),
+            opt.visit_counters.data_ptr(), s.fwd.world_grad_score.data_ptr(),
+            projective_depth_state(cfg)
+        }, cfg);
+        return;
+    }
+#endif
 
     // 3DGUT adds raster world gradients; 3DGS/Mip receive only projection
     // gradients, plus the PCA regularizer's when it ran. Null channels are

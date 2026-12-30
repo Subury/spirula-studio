@@ -4,6 +4,10 @@
 #include "engine/EngineCommon.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
+#ifndef SS_BACKEND_VULKAN
+#include "engine/InstantGsOptim.h"
+#include "engine/InstantGsRaster.h"
+#endif
 
 #include "kernels/bilagrid/BilagridBindings.h"
 #include "kernels/projection/ProjectionBwd.cuh"
@@ -200,6 +204,42 @@ static void _engine_raster_proj_backward(
 
     std::vector<DeviceTensorFloat2D> v_splats_w_out, v_splats_s_out;
 
+#ifndef SS_BACKEND_VULKAN
+    if (engine().fwd.macro_log2 == spirula::instantgs_raster::kCustomBins) {
+        auto& fwd = engine().fwd;
+        const auto& cam = engine().camera;
+        const int n = (int)engine().cur_num_splats;
+        fwd.accum_mode = accum_weight_map.data_ptr() ? accum_mode : DensifyAccumMode::None;
+        const size_t count = accum_any(fwd.accum_mode)
+            ? (size_t)n * accum_lanes(fwd.accum_mode) : 0;
+        const size_t span = count ? DevicePool::arena_span({count * sizeof(float)}) : 0;
+        // The fused InstantGS optimizer reads the native bucket gradients.
+        // Only opacity is shared with the engine's observation kernels.
+        const bool opacity_only = spirula::instantgs_optim::requested();
+        const int64_t rows = (int64_t)cam.num * n;
+        const size_t grad_span = opacity_only
+            ? DevicePool::arena_span({(size_t)rows * sizeof(float)})
+            : pool_arena_span_like(fwd.splats_s);
+        pool_begin_phase(PoolPhase::RasterBwd, grad_span + span);
+        v_splats_w_out = v_splats_w;
+        v_splats_s_out = opacity_only
+            ? PackedTensorArray<1>::empty_pool(rows, PoolSlot::RasterBwdVScreen)
+            : PackedTensorArray<SCR2_STRIDE>::zeros_pool(fwd.splats_s, PoolSlot::RasterBwdVScreen);
+        if (count) {
+            fwd.accum_weight.resize_reused(PoolSlot::RasterBwdAccumWeight, count);
+            fwd.accum_weight.zero();
+        } else {
+            fwd.accum_weight = DeviceVector<float>();
+        }
+        spirula::instantgs_raster::backward(
+            {cam.num, n, cam.width, cam.height, fwd.kernel_cut, fwd.aabb.data_ptr(),
+             nullptr, fwd.splats_s[0].data_ptr()},
+            {fwd.raw_rgb.data_ptr(), fwd.render_Ts.data_ptr(), fwd.last_ids.data_ptr()},
+            {v_render_rgb.data_ptr(), v_render_Ts.data_ptr(), accum_weight_map.data_ptr(),
+             fwd.accum_mode, v_splats_s_out[0].data_ptr(), fwd.accum_weight.data_ptr(),
+             engine().max_weight.value.data_ptr(), engine().max_weight.step_scale, opacity_only});
+    } else
+#endif
     if (engine().primitive == "3dgs" || engine().primitive == "mip") {
         auto [vw, vs, accum_weight] = rasterize_to_pixels_3dgs_bwd(
             engine().cur_num_splats,
@@ -618,10 +658,10 @@ static std::map<std::string, float> _engine_loss(
 
     PerPixelGrads pixel_grads = {};
 
-    // Allocate per-pixel gradient outputs. Once the appearance chain has its
-    // float16 copy, only a distortion term reads the rasterizer's own colour
-    // again, so without one v_rgb takes its buffer.
-    if (engine().fwd.dist_type == DistortionType::None &&
+    // The bucket backward and distortion terms still read the original FP32
+    // colour. Native bins without distortion can reuse its buffer for v_rgb.
+    if (engine().fwd.macro_log2 >= kMacroLog2Min &&
+        engine().fwd.dist_type == DistortionType::None &&
         engine().fwd.raw_rgb16.data_ptr() != nullptr) {
         pixel_grads.v_render_rgb = engine().fwd.raw_rgb;
         engine().fwd.raw_rgb = DeviceTensor3D<float3>();

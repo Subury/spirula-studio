@@ -7,12 +7,15 @@
 //  - Hard-core padding=same
 
 #include "kernels/loss/FusedSSIM.cuh"
+#include "core/InstantGsGraph.h"
 #include "kernels/loss/PerPixelLoss.cuh"  // SsimLossMapMode
+#include "core/InstantGs.h"
 #include "core/PixelFormat.h"
 
 
 #include <cooperative_groups.h>
 #include <algorithm>
+#include <cstdio>
 #include <type_traits>
 #include <iostream>
 
@@ -1072,6 +1075,160 @@ __global__ void memory_efficient_ssim_backward_kernel(
         ssim_val /= 3*B*H*W;
         atomicAddFVec<BLOCK_X_ME*BLOCK_Y_ME>(out_ssim_val, ssim_val);
     }
+}
+
+// InstantGS uses a radius-one Gaussian (sigma 1.5). Two pixels of input halo
+// give each output all nine overlapping windows without global derivative buffers.
+__device__ __forceinline__ float instant_ssim_weight(int d) {
+    return d == 0 ? 0.384397341753f : 0.307801329123f;
+}
+
+struct InstantRgbTerms {
+    float l1, l2;
+    bool write_map;
+    float* raw;
+};
+
+template<bool FUSED_RGB>
+__global__ void __launch_bounds__(256) instant_ssim_kernel(
+    int B, int H, int W, SsimImg img1, SsimImg img2,
+    float scale, float* __restrict__ grad, float* __restrict__ value,
+    float map_weight, float* __restrict__ map, int mode, InstantRgbTerms rgb
+) {
+    constexpr int T = 16, S = T + 2, L = T + 4;
+    constexpr float c1 = 0.0001f, c2 = 0.0009f;
+    __shared__ float x[3][L * L], y[3][L * L];
+    __shared__ float3 deriv[3][S * S];
+    const int tid = threadIdx.x, b = blockIdx.z;
+    const int x0 = blockIdx.x * T, y0 = blockIdx.y * T;
+    const float inv_count = 1.0f / (3.0f * B * W * H);
+    for (int i = tid; i < L * L; i += T * T) {
+        int px = x0 + i % L - 2, py = y0 + i / L - 2;
+        float3 a = make_float3(0), t = make_float3(0);
+        if ((unsigned)px < (unsigned)W && (unsigned)py < (unsigned)H) {
+            size_t p = ((size_t)b * H + py) * W + px;
+            a = pixel_load3(img1.p, img1.f, p);
+            t = pixel_load3(img2.p, img2.f, p);
+        }
+        x[0][i] = a.x; x[1][i] = a.y; x[2][i] = a.z;
+        y[0][i] = t.x; y[1][i] = t.y; y[2][i] = t.z;
+    }
+    __syncthreads();
+
+    float total = 0.0f;
+    float2 raw = {};
+    for (int i = tid; i < S * S; i += T * T) {
+        int u = i % S, v = i / S;
+        int cx = x0 + u - 1, cy = y0 + v - 1;
+        if ((unsigned)cx >= (unsigned)W || (unsigned)cy >= (unsigned)H) {
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) deriv[c][i] = make_float3(0);
+            continue;
+        }
+        const int center = (v + 1) * L + u + 1;
+        float score = 0.0f, mapped = 0.0f;
+        float absolute = 0.f, squared = 0.f;
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            // Centring the samples avoids cancellation on nearly constant patches.
+            float ax = x[c][center], ay = y[c][center];
+            if constexpr (FUSED_RGB) {
+                const float diff = ay - ax;
+                absolute += fabsf(diff);
+                squared += diff * diff;
+            }
+            float dx = 0, dy = 0, xx = 0, yy = 0, xy = 0;
+            #pragma unroll
+            for (int j = -1; j <= 1; ++j) {
+                #pragma unroll
+                for (int k = -1; k <= 1; ++k) {
+                    if (j == 0 && k == 0) continue;
+                    float w = instant_ssim_weight(j) * instant_ssim_weight(k);
+                    int q = center + j * L + k;
+                    float a = x[c][q] - ax, t = y[c][q] - ay;
+                    dx += w * a; dy += w * t;
+                    xx += w * a * a; yy += w * t * t; xy += w * a * t;
+                }
+            }
+            const float mx = ax + dx, my = ay + dy;
+            const float vx = xx - dx * dx, vy = yy - dy * dy;
+            const float cov2 = 2.0f * (xy - dx * dy) + c2;
+            const float ia = 1.0f / (mx * mx + my * my + c1);
+            const float ib = 1.0f / (vx + vy + c2);
+            const float lum = (2.0f * mx * my + c1) * ia;
+            const float cs = cov2 * ib, ssim = lum * cs;
+            score += ssim;
+            if (map) {
+                if (mode == (int)SsimLossMapMode::SsimCs) mapped += cs;
+                else if (mode == (int)SsimLossMapMode::SsimStr)
+                    mapped += cov2 / (2.0f * sqrtf(fmaxf(vx, 0.f) * fmaxf(vy, 0.f)) + c2);
+                else mapped += ssim;
+            }
+
+            // Each window contributes w * (g0 + gx * rendered + gy * reference).
+            float gm = 2.0f * cs * ia * (my - lum * mx);
+            float gx = -2.0f * ssim * ib, gy = 2.0f * lum * ib;
+            deriv[c][i] = make_float3(gm - gx * mx - gy * my, gx, gy);
+        }
+        if (u > 0 && u <= T && v > 0 && v <= T) {
+            total += score;
+            const size_t pixel = ((size_t)b * H + cy) * W + cx;
+            if constexpr (FUSED_RGB) {
+                const float mse = squared * (1.f / 3.f);
+                const float loss = rgb.l1 * (absolute * (1.f / 3.f)) + rgb.l2 * mse;
+                // Only the PSNR statistic clips the per-pixel squared error.
+                raw.x += isfinite(loss) ? loss : 0.f;
+                raw.y += fminf(fmaxf(mse, 0.f), 1.f);
+                if (map) {
+                    const float base = rgb.write_map ? fabsf(loss) : 0.f;
+                    map[pixel] = mode ? base + map_weight * (1.f - mapped / 3.f) : base;
+                }
+            } else if (map) {
+                map[pixel] += map_weight * (1.f - mapped / 3.f);
+            }
+        }
+    }
+    __syncthreads();
+
+    int u = tid % T, v = tid / T;
+    if (x0 + u < W && y0 + v < H) {
+        size_t p = ((size_t)b * H + y0 + v) * W + x0 + u;
+        int q = (v + 2) * L + u + 2;
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            float3 g = make_float3(0);
+            #pragma unroll
+            for (int j = -1; j <= 1; ++j) {
+                #pragma unroll
+                for (int k = -1; k <= 1; ++k) {
+                    float w = instant_ssim_weight(j) * instant_ssim_weight(k);
+                    g += deriv[c][(v + 1 + j) * S + u + 1 + k] * w;
+                }
+            }
+            const float ssim_grad = (scale * inv_count) * (g.x + g.y * x[c][q] + g.z * y[c][q]);
+            if constexpr (FUSED_RGB) {
+                // The Slang RGB loss divides by pixels first, then by channels.
+                const float inv_pixels = 1.f / (float(B) * W * H);
+                const float diff = y[c][q] - x[c][q];
+                const float sign = diff > 0.f ? 1.f : (diff == 0.f ? 0.f : -1.f);
+                const float l1 = (1.f / 3.f) * (rgb.l1 * inv_pixels);
+                const float l2 = (1.f / 3.f) * (rgb.l2 * inv_pixels) * diff;
+                const float pixel_grad = -(l2 + l2 + sign * l1);
+                grad[p * 3 + c] = pixel_grad + ssim_grad;
+            } else {
+                grad[p * 3 + c] += ssim_grad;
+            }
+        }
+    }
+    if constexpr (FUSED_RGB) {
+        static_assert((int)RawLossIndex::RgbLoss == 0 && (int)RawLossIndex::RgbL2 == 1);
+        atomicAddFVec<T * T>(reinterpret_cast<float2*>(rgb.raw), raw);
+        if (tid == 0 && x0 == 0 && y0 == 0 && b == 0) {
+            rgb.raw[(int)RawLossIndex::PixelsTotal] = float(B) * W * H;
+            rgb.raw[(int)RawLossIndex::MaskTotal] = float(B) * W * H;
+        }
+    }
+    if (value) atomicAddFVec<T * T>(value, total * inv_count);
 }
 
 // ------------------------------------------
@@ -2312,6 +2469,21 @@ static inline void _launch_fused_ssim_inplace(
 
     const SsimImg p_img1{(const void*)img1.data, pixel_format(img1)};
     const SsimImg p_img2{(const void*)img2.data, pixel_format(img2)};
+    if (!mask_ptr && !clip_keep && saturation_threshold <= 0.f && blur_tolerance <= 0.f &&
+        dL_dimg1.data && spirula::instantgs_on("INSTANTGS_SSIM")) {
+        static thread_local bool reported = false;
+        if (!reported && spirula::env_on("INSTANTGS_TRACE")) {
+            std::fprintf(stderr, "[instantgs] 3x3 SSIM gradient\n");
+            reported = true;
+        }
+        const dim3 grid((W + 15) / 16, (H + 15) / 16, B);
+        instant_ssim_kernel<false><<<grid, 256>>>(
+            B, H, W, p_img1, p_img2, dL_dmap, _nullable_f(dL_dimg1), ssim_buf,
+            ssim_loss_map_weight, ssim_loss_map_mode ? _nullable_f(ssim_loss_map) : nullptr,
+            ssim_loss_map_mode, InstantRgbTerms{});
+        CHECK_DEVICE_ERROR(cudaGetLastError());
+        return;
+    }
     // Without an image mask the clip coverage is the whole coverage.
     const float* mask_w = clip_keep && mask_ptr == nullptr
         ? clip_keep
@@ -2417,6 +2589,27 @@ float fused_ssim_inplace(
     return -1.0f;
 }
 
+float instantgs_fused_rgb_ssim_async(
+    BufferView<4> render, BufferView<4> ref, float l1, float l2, float dL_dmap,
+    BufferView<4> grad, BufferView<4> loss_map, bool write_rgb_map,
+    float map_weight, int map_mode, float* raw_losses, AsyncReadout<float>& readout
+) {
+    const int B = render.shape[0], H = render.shape[1], W = render.shape[2];
+    const SsimImg img1{render.data, pixel_format(render)};
+    const SsimImg img2{ref.data, pixel_format(ref)};
+    float* ssim_buf = DevicePool::global().acquire<float>(PoolSlot::SsimScalar, 1);
+    CHECK_DEVICE_ERROR(cudaMemsetAsync(ssim_buf, 0, sizeof(float)));
+    const dim3 grid((W + 15) / 16, (H + 15) / 16, B);
+    instant_ssim_kernel<true><<<grid, 256>>>(
+        B, H, W, img1, img2, dL_dmap, _nullable_f(grad), ssim_buf,
+        map_weight, _nullable_f(loss_map), map_mode, InstantRgbTerms{l1, l2, write_rgb_map, raw_losses});
+    CHECK_DEVICE_ERROR(cudaGetLastError());
+    const float* prev = readout.read_previous();
+    const float val = prev ? prev[0] : 0.0f;
+    spirula::graph::issue(readout, ssim_buf);
+    return val;
+}
+
 /*[AutoHeaderGeneratorExport]*/
 float fused_ssim_inplace_async(
     BufferView<4> img1,
@@ -2442,7 +2635,7 @@ float fused_ssim_inplace_async(
 
     const float* prev = readout.read_previous();
     float val = prev ? prev[0] : 0.0f;
-    readout.issue(ssim_buf);
+    spirula::graph::issue(readout, ssim_buf);
     return val;
 }
 
@@ -2548,7 +2741,7 @@ float fused_scielab_inplace_async(
                                   loss_map, loss_map_weight, saturation_threshold);
     const float* prev = readout.read_previous();
     float val = prev ? prev[0] : 0.0f;
-    readout.issue(val_buf);
+    spirula::graph::issue(readout, val_buf);
     return val;
 }
 
@@ -2659,6 +2852,6 @@ float fused_flip_inplace_async(
                                saturation_threshold);
     const float* prev = readout.read_previous();
     float val = prev ? prev[0] : 0.0f;
-    readout.issue(val_buf);
+    spirula::graph::issue(readout, val_buf);
     return val;
 }

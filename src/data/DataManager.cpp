@@ -891,6 +891,9 @@ public:
     const DecodedBatch& next_train_batch();
     void                fetch_one(int32_t index, DecodedBatch& out);
     void                prefetch_one(int32_t index);
+    void                fetch_camera(int32_t index, DecodedBatch& out);
+    void                read_rgb(int32_t index, uint8_t* dst) const;
+    void                read_mask(int32_t index, uint8_t* dst) const;
     void                stop_prefetch();
 
     std::string data_error() const;
@@ -2665,6 +2668,36 @@ void DataManagerImpl::prefetch_one(int32_t index) {
     });
 }
 
+void DataManagerImpl::fetch_camera(int32_t index, DecodedBatch& out) {
+    if (index < 0 || (size_t)index >= _image_filenames.size())
+        throw std::runtime_error("DataManager::fetch_camera: index out of range");
+    const std::vector<int32_t> one{index};
+    allocate_batch(out, build_index_groups_member(one).front(), one, 1, /*zero_pixels=*/false);
+}
+
+void DataManagerImpl::read_rgb(int32_t index, uint8_t* dst) const {
+    const size_t i = (size_t)index;
+    if (index < 0 || i >= _image_filenames.size())
+        throw std::runtime_error("DataManager::read_rgb: index out of range");
+    if (_cfg.cache_mode == CacheMode::CPU && !_cfg.fetch_only)
+        std::memcpy(dst, _rgb_cache[i].data(), _rgb_cache[i].size());
+    else
+        decode_rgb_of(index, _heights[i], _widths[i], _rgb_dtype[i], dst, /*decode_threads=*/1);
+}
+
+void DataManagerImpl::read_mask(int32_t index, uint8_t* dst) const {
+    const size_t i = (size_t)index;
+    if (index < 0 || i >= _image_filenames.size())
+        throw std::runtime_error("DataManager::read_mask: index out of range");
+    const int h = _heights[i], w = _widths[i];
+    if (!has_masks() || !mask_present(index))
+        std::memset(dst, 1, (size_t)h * w);
+    else if (_mask_cache.empty() || _mask_cache[i].empty())
+        decode_mask_of(index, h, w, dst);
+    else
+        cpu_nearest_resize_u8(_mask_cache[i].data(), _mask_h_per[i], _mask_w_per[i], dst, h, w);
+}
+
 void DataManagerImpl::fetch_now(int32_t index, DecodedBatch& out) {
     const int64_t N = (int64_t)_image_filenames.size();
     if (index < 0 || (int64_t)index >= N)
@@ -2749,6 +2782,9 @@ const TrainStep&    DataManager::next_train_step()         { return _impl->next_
 const DecodedBatch& DataManager::next_train_batch()        { return _impl->next_train_batch(); }
 void      DataManager::fetch_one(int32_t i, DecodedBatch& o) { _impl->fetch_one(i, o); }
 void      DataManager::prefetch_one(int32_t i) { _impl->prefetch_one(i); }
+void      DataManager::fetch_camera(int32_t i, DecodedBatch& o) { _impl->fetch_camera(i, o); }
+void      DataManager::read_rgb(int32_t i, uint8_t* dst) const { _impl->read_rgb(i, dst); }
+void      DataManager::read_mask(int32_t i, uint8_t* dst) const { _impl->read_mask(i, dst); }
 void      DataManager::stop_prefetch() { _impl->stop_prefetch(); }
 std::string DataManager::data_error() const { return _impl->data_error(); }
 void      DataManager::resolve_data_error(bool r) { _impl->resolve_data_error(r); }

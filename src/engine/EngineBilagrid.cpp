@@ -18,6 +18,9 @@
 #include <string>
 #include <vector>
 #include "core/Env.h"
+#ifndef SS_BACKEND_VULKAN
+#include "core/InstantGsGraph.h"
+#endif
 
 
 static constexpr backend::Stream kBilagridStream = (backend::Stream)0;
@@ -71,6 +74,9 @@ static bool _bg_bwd_profile() {
 // default; SS_BILAGRID_BWD=off restores the fixed-v1 baseline (no selector,
 // timing only under the profile flag).
 static bool _bg_selector_on() {
+#ifndef SS_BACKEND_VULKAN
+    if (spirula::graph::capacity()) return false;
+#endif
     static const bool on = []() {
         const char* e = spirula::env("BILAGRID_BWD");
         return !(e && std::string(e) == "off");

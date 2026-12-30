@@ -4,6 +4,9 @@
 #include "engine/Engine.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
+#ifndef SS_BACKEND_VULKAN
+#include "engine/InstantGsOptim.h"
+#endif
 
 #include "checkpoint/Adapt.h"
 #include "checkpoint/BackgroundExport.h"
@@ -41,6 +44,16 @@ namespace fs = std::filesystem;
 
 std::function<void()> g_checkpoint_writer_gate;
 
+#ifndef SS_BACKEND_VULKAN
+namespace ig = spirula::instantgs_optim;
+
+// The native FP32 slots are placeholders except for the opacity variance
+// that the relocation kernel reads before the next optimizer update.
+bool unused_native_moment(const std::string& name) {
+    return name.rfind("eng.g1_", 0) == 0 ||
+           (name.rfind("eng.g2_", 0) == 0 && name != "eng.g2_opacities");
+}
+#endif
 
 // Runtime scalars and layout validation; run configuration lives in config.json.
 static std::string _build_state_json(EngineState& s, int step, bool full) {
@@ -49,6 +62,14 @@ static std::string _build_state_json(EngineState& s, int step, bool full) {
     j << "{\n";
     j << "  \"format_version\": 1,\n";
     j << "  \"full_resume\": " << b(full) << ",\n";
+#ifndef SS_BACKEND_VULKAN
+    if (full && ig::current_moments(s.max_num_splats)) {
+        // Adapt may resize native rows. These original counts must survive it.
+        j << "  \"instantgs_adam_version\": " << ig::kMomentVersion << ",\n";
+        j << "  \"instantgs_adam_capacity\": " << s.max_num_splats << ",\n";
+        j << "  \"instantgs_adam_live\": " << s.cur_num_splats << ",\n";
+    }
+#endif
     j << "  \"quant_codec\": \"joint_u_log_sqrt_g2_v1\",\n";
     j << "  \"quant_block_size\": 256,\n";
     j << "  \"quant_eps\": 1e-15,\n";
@@ -219,6 +240,20 @@ static Capture describe_checkpoint(bool full, bool refinement_score = false) {
         throw std::runtime_error("engine_save_checkpoint: invalid colour basis");
 
     auto slots = DevicePool::global().saved(full ? SaveClass::Resume : SaveClass::Always);
+#ifndef SS_BACKEND_VULKAN
+    if (full && (ig::requested() || ig::current_moments(s.max_num_splats))) {
+        void* state = ig::current_moments(s.max_num_splats);
+        if (!state || !ig::requested() || !s.optim.initialized || !s.optim.fused_state_active ||
+            !s.optim.bias_correction_steps.data_ptr() || !s.optim.g2_opacities.data_ptr())
+            throw std::runtime_error(
+                "checkpoint: InstantGS Adam state unavailable for this model. "
+                "Use --early-stop-restore-best 0 when saving full training state");
+        slots.erase(std::remove_if(slots.begin(), slots.end(),
+            [](const auto& slot) { return unused_native_moment(slot.name); }), slots.end());
+        slots.push_back({"ig_adam_moments", state,
+                         ig::moment_bytes(s.max_num_splats), (uint8_t)NpyScalar::u1, SaveClass::Resume});
+    }
+#endif
     capture.device.reserve(slots.size() + 9);
     d.ranges.reserve(slots.size() + 9);
     d.members.reserve(slots.size());
@@ -567,6 +602,39 @@ int engine_load_checkpoint(std::string input_dir, bool restore_projective_depth)
     const bool fused = ckpt::read_state_int(state, "use_fused_proj_bwd_optim", 1) != 0;
     const JsonValue* primitive = state.find("primitive");
 
+    const int ig_version = ckpt::read_state_int(state, "instantgs_adam_version", INT_MAX);
+#ifdef SS_BACKEND_VULKAN
+    if (ig_version) throw std::runtime_error("InstantGS Adam checkpoints require CUDA");
+#else
+    const bool full = ckpt::read_state_int(state, "full_resume", 1, 1) != 0;
+    if (bool(ig_version) != (full && ig::requested()))
+        throw std::runtime_error("checkpoint: optimizer mismatch. Match SS_INSTANTGS_OPTIM to "
+                                 "the saved optimizer or use --init-ply for a fresh optimizer");
+    if (ig_version) {
+        if (ig_version != ig::kMomentVersion || step == 0 || !bias || !fused ||
+            sh_opt_bits != 32 || sh_val_bits != 32 || non_sh_bits != 32 ||
+            num_sh != 15 || sb_lobes != 0 || !primitive || primitive->as_string() != "3dgs" ||
+            ckpt::read_state_int(state, "instantgs_adam_capacity", INT_MAX, -1) != max_n ||
+            ckpt::read_state_int(state, "instantgs_adam_live", INT_MAX, -1) != cur_n)
+            throw std::runtime_error("checkpoint: InstantGS Adam requires the original capacity, "
+                                     "splat order and SH3 layout");
+        int records = 0, ages = 0, variances = 0;
+        for (const auto& m : members) {
+            if (m.name == "ig_adam_moments.npy") {
+                const auto info = ckpt::npy_locate(in, m.data_offset, m.size);
+                if (info.data_bytes != ig::moment_bytes(max_n) || info.descr != "|u1")
+                    throw std::runtime_error("checkpoint: invalid InstantGS Adam records");
+                ++records;
+            } else if (m.name == "eng.bias_correction_steps.npy") ++ages;
+            else if (m.name == "eng.g2_opacities.npy") ++variances;
+            else if (m.name.size() >= 4 && unused_native_moment(m.name.substr(0, m.name.size() - 4)))
+                throw std::runtime_error("checkpoint: mixed native and InstantGS Adam moments");
+        }
+        if (records != 1 || ages != 1 || variances != 1)
+            throw std::runtime_error("checkpoint: incomplete or duplicate InstantGS Adam state");
+    }
+#endif
+
     // Capacity must match the skeleton, or per-slot byte counts won't line up.
     if (s.max_num_splats != 0 && s.max_num_splats != max_n)
         throw std::runtime_error(
@@ -580,6 +648,9 @@ int engine_load_checkpoint(std::string input_dir, bool restore_projective_depth)
             std::to_string(s.num_sh) + " coefficients, " +
             std::to_string(s.sb_lobes) + " lobes vs checkpoint " +
             std::to_string(num_sh) + ", " + std::to_string(sb_lobes) + ")");
+#ifndef SS_BACKEND_VULKAN
+    ig::bound = {};
+#endif
     // Install runtime scalars + optimizer layout from the checkpoint.
     s.cur_num_splats = cur_n;
     s.max_num_splats = max_n;
@@ -621,6 +692,14 @@ int engine_load_checkpoint(std::string input_dir, bool restore_projective_depth)
         if (fn.size() < 4 || fn.compare(fn.size() - 4, 4, ".npy") != 0) continue;
         std::string base = fn.substr(0, fn.size() - 4);
 
+#ifndef SS_BACKEND_VULKAN
+        if (ig_version && base == "ig_adam_moments") {
+            const auto info = ckpt::npy_locate(in, m.data_offset, m.size);
+            ckpt::read_into_device(in, info.data_offset, ig::moments(s.max_num_splats),
+                                   info.data_bytes, host_stage);
+            continue;
+        }
+#endif
         PoolSlot slot; uint32_t sub;
         if (!parse_saved_name(base, slot, sub))
             throw std::runtime_error("engine_load_checkpoint: unknown slot '" + base + "'");
@@ -754,6 +833,11 @@ void engine_restore_model(const EngineModelSnapshot& snap) {
         s.optim.densify_sample_score = previous_score;
         throw std::runtime_error("model snapshot: the engine's buffers changed since it was taken");
     }
+#ifndef SS_BACKEND_VULKAN
+    // A validation snapshot restores only parameters, so later moments no
+    // longer correspond to the restored model. PLY-only export remains valid.
+    ig::bound = {};
+#endif
     DevicePool::global().set_splat_counts(s.cur_num_splats, s.max_num_splats);
     std::unique_ptr<char[]> stage(snap.file.empty() ? nullptr : new char[spirula::kFileBufferBytes]);
     for (size_t i = 0; i < c.device.size(); ++i) {

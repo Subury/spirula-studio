@@ -26,6 +26,7 @@ the detail.
 | [notes/spherical-voronoi-skybox.md](notes/spherical-voronoi-skybox.md) | the spherical Voronoi skybox: the function, its seed and rates, the tile-culled kernels, speed against the SH skybox |
 | [notes/s-cielab.md](notes/s-cielab.md) | the S-CIELAB alternative to SSIM: colour pipeline, blur radii, the `auto` densification map |
 | [notes/batch-size.md](notes/batch-size.md) | images per step: the rule on the image count, the measurements behind it, the late rate drop, what did not work |
+| [notes/merged-split-step.md](notes/merged-split-step.md) | `--gpu-kernels instant`: one fused update from all of a split step's images, when it applies, what it keeps in memory |
 | [notes/training-speed.md](notes/training-speed.md) | `--speed`: shorter runs on a schedule played faster at raised rates, `--reset-split-parent`, `--min-relocate-fraction`, the measurements behind them, what did not help |
 | [notes/pca-reg.md](notes/pca-reg.md) | the local-PCA surface regularizer (PCAsplat): its terms, the six ways of finding neighbours, and what each costs |
 | [notes/flip.md](notes/flip.md) | the FLIP alternative: the viewing distance that makes its filters 11x11, where it departs from the reference, its two densification maps |

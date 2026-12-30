@@ -161,8 +161,9 @@ __global__ void rasterize_to_pixels_fwd_kernel(
 
     // gaussians overlapping this micro-tile's macro tile
     int32_t range_start = tile_offsets[tile_id];
+    // With GPU-sized bins, one extra offset holds the actual end on device.
     int32_t range_end =
-        (image_id == I - 1) && (tile_id == tile_width * tile_height - 1)
+        n_isects != UINT32_MAX && (image_id == I - 1) && (tile_id == tile_width * tile_height - 1)
             ? n_isects
             : tile_offsets[tile_id + 1];
     uint32_t num_batches =

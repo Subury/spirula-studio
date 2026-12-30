@@ -19,6 +19,11 @@ ss_collect_sources(SPLAT_SOURCES)
 # backend/vulkan/.
 file(GLOB SS_CUDA_BACKEND_SOURCES CONFIGURE_DEPENDS ${SS_SRC}/backend/cuda/*.cu)
 list(APPEND SPLAT_SOURCES ${SS_CUDA_BACKEND_SOURCES})
+set(SS_IG_DIR ${SS_SRC}/kernels/instantgs)
+set(SS_IG_CUDA ${SS_IG_DIR}/InstantRaster.cu
+               ${SS_IG_DIR}/InstantOptimizer.cu
+               ${SS_IG_DIR}/vendor/rasterizer/forward.cu
+               ${SS_IG_DIR}/vendor/rasterizer/backward.cu)
 
 # ---------------------------------------------------------------------------
 # Detect CUDA architectures
@@ -50,6 +55,23 @@ string(REPLACE " " ";" TORCH_CUDA_ARCH_LIST "${TORCH_CUDA_ARCH_LIST}")
 list(REMOVE_DUPLICATES TORCH_CUDA_ARCH_LIST)
 
 message(STATUS "CUDA architecture(s): ${TORCH_CUDA_ARCH_LIST}")
+
+# The training kernels use Ampere MMA and asynchronous copies. Keep older
+# CUDA builds usable with the native renderer, including mixed arch lists.
+set(SS_IG_SUPPORTED ON)
+foreach(arch ${TORCH_CUDA_ARCH_LIST})
+    if(arch LESS 80 OR CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12)
+        set(SS_IG_SUPPORTED OFF)
+    endif()
+endforeach()
+if(SS_IG_SUPPORTED)
+    list(APPEND SPLAT_SOURCES ${SS_IG_CUDA})
+    set_source_files_properties(${SS_IG_CUDA} PROPERTIES
+        INCLUDE_DIRECTORIES "${SS_IG_DIR}/vendor")
+else()
+    message(STATUS "InstantGS raster disabled for this CUDA target list")
+    list(APPEND SPLAT_SOURCES ${SS_IG_DIR}/Unavailable.cpp)
+endif()
 
 # "<arch>-real" emits cubin only; the bare form also emits PTX. See
 # SS_CUDA_EMBED_PTX in SsOptions.cmake for why the default drops it.
@@ -126,6 +148,33 @@ endif()
 # `spirula` a self-contained executable.
 add_library(csrc STATIC ${SPLAT_SOURCES})
 
+option(SS_IG_PAPER "Build the optional InstantGS training pipeline on Linux" OFF)
+if(SS_IG_PAPER)
+    if(NOT SS_IG_SUPPORTED OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "SS_IG_PAPER needs Linux, CUDA 12+ and SM 80+")
+    endif()
+    set(SS_PAPER ${SS_IG_DIR}/paper)
+    file(GLOB_RECURSE SS_PAPER_SOURCES CONFIGURE_DEPENDS
+        ${SS_PAPER}/ig/*.cu ${SS_PAPER}/ig/*.cpp)
+    file(GLOB SS_PAPER_TOP CONFIGURE_DEPENDS ${SS_PAPER}/Paper*.cu)
+    add_library(spirula_paper SHARED ${SS_PAPER_SOURCES} ${SS_PAPER_TOP})
+    set(SS_PAPER_CCCL "" CACHE PATH "CUDA 12.9 CCCL headers for InstantGS onesweep")
+    if(SS_PAPER_CCCL)
+        set_source_files_properties(${SS_PAPER}/ig/common/radix_sort.cu
+            ${SS_PAPER}/ig/training/densification/densification_select.cu
+            PROPERTIES INCLUDE_DIRECTORIES "${SS_PAPER_CCCL}")
+    endif()
+    target_include_directories(spirula_paper PRIVATE ${SS_PAPER}/ig ${SS_PAPER} ${SS_SRC})
+    target_link_libraries(spirula_paper PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+    set_target_properties(spirula_paper PROPERTIES CXX_STANDARD 20 CUDA_STANDARD 17
+        CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
+    target_compile_options(spirula_paper PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+    target_link_options(spirula_paper PRIVATE "-Wl,--no-undefined")
+    target_link_libraries(csrc spirula_paper)
+    target_sources(csrc PRIVATE ${SS_SRC}/engine/EnginePaper.cu ${SS_SRC}/engine/PanoramaFaces.cpp)
+    set_property(SOURCE ${SS_SRC}/app/TrainerCore.cpp APPEND PROPERTY COMPILE_DEFINITIONS SS_IG_PAPER)
+endif()
+
 target_include_directories(csrc PRIVATE
     ${SS_SRC}
     ${SS_SRC}/external/apriltag
@@ -156,6 +205,17 @@ include(CheckLinkerFlag)
 check_linker_flag(CXX "LINKER:--wrap=cudaLaunchKernel" SS_HAS_LINKER_WRAP)
 if(SS_HAS_LINKER_WRAP)
     target_link_options(csrc INTERFACE "LINKER:--wrap=cudaLaunchKernel")
+    # Redirect this thread's legacy launches only during a managed graph step.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+       AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13
+       AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 14)
+        set_source_files_properties(${SS_SRC}/backend/cuda/InstantGsGraph.cu
+            PROPERTIES COMPILE_DEFINITIONS SS_GRAPH_WRAP=1)
+        foreach(api IN ITEMS __cudaLaunchKernel cudaMemset cudaMemsetAsync
+                             cudaMemcpy cudaMemcpyAsync cudaFree)
+            target_link_options(csrc INTERFACE "LINKER:--wrap=${api}")
+        endforeach()
+    endif()
 endif()
 
 set(SS_APP_LIBS csrc CUDA::cudart)
@@ -166,6 +226,33 @@ set(SS_APP_LIBS csrc CUDA::cudart)
 # The Vulkan branch builds its comparing twins unconditionally.
 # ---------------------------------------------------------------------------
 if(SS_BUILD_BACKEND_TESTS)
+    if(SS_IG_SUPPORTED)
+        add_executable(instantgs_raster ${SS_SRC}/backend/tests/instantgs_raster.cu)
+        target_include_directories(instantgs_raster PRIVATE ${SS_SRC})
+        target_link_libraries(instantgs_raster PRIVATE csrc CUDA::cudart)
+        target_compile_options(instantgs_raster PRIVATE --expt-relaxed-constexpr)
+        set_property(TARGET instantgs_raster PROPERTY CUDA_STANDARD 17)
+
+        add_executable(instantgs_adam ${SS_SRC}/backend/tests/instantgs_adam.cu)
+        target_include_directories(instantgs_adam PRIVATE ${SS_SRC} ${SS_IG_DIR}/vendor)
+        target_link_libraries(instantgs_adam PRIVATE csrc CUDA::cudart)
+        target_compile_options(instantgs_adam PRIVATE --expt-relaxed-constexpr)
+        set_property(TARGET instantgs_adam PROPERTY CUDA_STANDARD 17)
+    endif()
+    add_executable(instantgs_relocation_mask
+        ${SS_SRC}/backend/tests/instantgs_relocation_mask.cu)
+    target_include_directories(instantgs_relocation_mask PRIVATE ${SS_SRC})
+    add_executable(instantgs_views ${SS_SRC}/backend/tests/instantgs_views.cu)
+    target_include_directories(instantgs_views PRIVATE ${SS_SRC})
+    target_compile_options(instantgs_views PRIVATE --expt-relaxed-constexpr)
+    set_target_properties(instantgs_views instantgs_relocation_mask PROPERTIES CUDA_STANDARD 17)
+    get_source_file_property(SS_GRAPH_DEFINES ${SS_SRC}/backend/cuda/InstantGsGraph.cu COMPILE_DEFINITIONS)
+    if(SS_GRAPH_DEFINES)
+        add_executable(instantgs_graph ${SS_SRC}/backend/tests/instantgs_graph.cu)
+        target_include_directories(instantgs_graph PRIVATE ${SS_SRC})
+        target_link_libraries(instantgs_graph PRIVATE csrc CUDA::cudart)
+        set_property(TARGET instantgs_graph PROPERTY CUDA_STANDARD 17)
+    endif()
     file(GLOB SS_PARITY_TESTS CONFIGURE_DEPENDS
         ${SS_SRC}/backend/tests/*.cpp
         ${SS_SRC}/backend/tests/engine/*.cpp)

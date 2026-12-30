@@ -1,4 +1,5 @@
 #include "kernels/raster/RasterizationFwd.cuh"
+#include "core/InstantGsGraph.h"
 
 #include <core/Common.cuh>
 
@@ -65,7 +66,7 @@ inline void launch_rasterize_to_pixels_fwd_kernel(
     uint32_t I = transmittances.size<0>();  // number of images
     uint32_t tile_height = tile_offsets.size<1>();
     uint32_t tile_width = tile_offsets.size<2>();
-    uint32_t n_isects = flatten_ids.size();
+    uint32_t n_isects = spirula::graph::capacity() ? UINT32_MAX : (uint32_t)flatten_ids.size();
 
     rasterize_to_pixels_fwd_kernel_wrapper<SplatPrimitive, dist_type, output_median,
                                            output_score>(

@@ -7,6 +7,11 @@
 #include "engine/EngineState.h"
 
 #include "core/Env.h"
+#ifndef SS_BACKEND_VULKAN
+#include "core/InstantGs.h"
+#include "core/InstantGsGraph.h"
+#include "engine/InstantGsRaster.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 
 extern void _engine_background_forward();
@@ -121,6 +127,9 @@ bool bin_tile_log() {
 
 void engine_bin_tile_observe(double step_seconds) {
     if (engine().bin_tile_request != 0) return;
+#ifndef SS_BACKEND_VULKAN
+    if (engine().fwd.macro_log2 == spirula::instantgs_raster::kCustomBins) return;
+#endif
     BinTileChoice& c = bin_choice();
     if (c.probing == 1 && c.dir > 0 && step_seconds > kBinTileAbort * c.base) {
         if (bin_tile_log())
@@ -357,6 +366,31 @@ void forward_3dgs(
 
     const ColorBasis color = engine_color();
     const bool has_tile_mask = engine().fwd.tile_active.data_ptr() != nullptr;
+    const bool custom_raster = engine().in_train_step && spirula::env_on("INSTANTGS_RASTER");
+    if (custom_raster) {
+#ifdef SS_BACKEND_VULKAN
+        throw std::runtime_error("SS_INSTANTGS_RASTER=1 requires the CUDA backend");
+#else
+        const auto& opt = spirula::instantgs_options;
+        if (!opt.enabled || opt.graph || spirula::env_on("INSTANTGS_GRAPH") ||
+            spirula::graph::capacity() || opt.compact != 1.0f || primitive != "3dgs" ||
+            stochastic || packed || engine().camera.num < 1 || engine().camera.num > 2 ||
+            engine().cur_num_splats > INT32_MAX / 2 ||
+            engine().camera.model == CameraModelType::EQUIRECTANGULAR ||
+            engine().background.enabled || has_tile_mask || engine().gt.has_mask ||
+            engine().bilagrid_rgb.enabled || !engine().ppisp.enabled ||
+            engine().fwd.kernel_cut != 0.0f || output_normal || output_depth ||
+            output_median || output_score || dist_any(dist_type))
+            throw std::runtime_error(
+                "SS_INSTANTGS_RASTER=1 requires RGB-only 3dgs training with one or two views, "
+                "no panorama, distortion loss or learned score. Set SS_INSTANTGS_GRAPH=0 and use "
+                "--instantgs 1 --instantgs-compact 1 --instantgs-graph 0 "
+                "--train-batch-size 2 --split-batch 0 --packed 0 --viewer-kernel-fraction 0 "
+                "--background-mode black --background-transparency-suppression none --mask-mode off "
+                "--load-depths 0 --load-normals 0 --calib-warp-parallax 0 "
+                "--use-bilateral-grid 0 --use-ppisp 1");
+#endif
+    }
     DeviceVector<float> proj_radii =
         has_tile_mask ? DeviceVector<float>() : engine().optim.radii;
 
@@ -496,6 +530,7 @@ void forward_3dgs(
             ? (float)engine().camera.width : 0.0f;
     ellipse.wrap_x = engine().fwd.wrap_x = wrap_x;
     ellipse.by_tile_only = stochastic && !_engine_stochastic_depth_sorted();
+    ellipse.training_3dgs = engine().in_train_step && primitive == "3dgs" && !stochastic;
 
     auto& bin = bin_choice();
     engine().fwd.macro_log2 = engine_bin_macro_log2();
@@ -517,33 +552,69 @@ void forward_3dgs(
     timing.reset();
     timing.emplace(StepPart::Render, StepScale::SplatsPixels);
 
-    auto [isect_ids, flatten_ids, tile_offsets] = do_intersect_tile_generic(
-        aabb_q, depths_nd, ellipse, footprint,
-        (uint32_t)engine().camera.num,
-        engine().camera.intrins,
-        (uint32_t)engine().camera.width,
-        (uint32_t)engine().camera.height,
-        image_ids_ptr,
-        engine().fwd.tile_active.data_ptr(),
-        engine().fwd.macro_log2
-    );
+    RenderOutput::TensorTuple renders, distortions;
+    DeviceTensor3D<float> render_Ts, render_median;
+    DeviceTensor3D<int32_t> last_ids;
+    DeviceVector<int32_t> flatten_ids;
+    DeviceTensor3D<int32_t> tile_offsets;
+    int64_t pair_count;
+#ifndef SS_BACKEND_VULKAN
+    if (custom_raster) {
+        const auto& cam = engine().camera;
+        auto& fwd = engine().fwd;
+        pool_begin_phase(PoolPhase::TileIsect);
+        RenderOutput::resize<RenderOutputType::RGB>(
+            renders, cam.num, cam.height, cam.width, PoolSlot::Renders);
+        render_Ts.resize(PoolSlot::RenderTs, cam.num, cam.height, cam.width);
+        last_ids.resize(PoolSlot::RenderLastIds, cam.num, cam.height, cam.width);
+        pair_count = spirula::instantgs_raster::forward(
+            {cam.num, (int)engine().cur_num_splats, cam.width, cam.height, fwd.kernel_cut,
+             aabb_q.data_ptr(), depths_nd.data_ptr(), fwd.splats_s[0].data_ptr()},
+            {std::get<0>(renders).data_ptr(), render_Ts.data_ptr(), last_ids.data_ptr()});
+        fwd.macro_log2 = spirula::instantgs_raster::kCustomBins;
+    } else
+#endif
+    {
+        std::tie(std::ignore, flatten_ids, tile_offsets) = do_intersect_tile_generic(
+            aabb_q, depths_nd, ellipse, footprint,
+            (uint32_t)engine().camera.num,
+            engine().camera.intrins,
+            (uint32_t)engine().camera.width,
+            (uint32_t)engine().camera.height,
+            image_ids_ptr,
+            engine().fwd.tile_active.data_ptr(),
+            engine().fwd.macro_log2
+        );
+        pair_count = (int64_t)flatten_ids.size();
+    }
 
-    if (bin.probing != 1 && engine().fwd.macro_log2 == bin.macro_log2) {
-        bin.pairs_per_splat = (double)flatten_ids.size() /
+    // The graph returns capacity here. Account for the true length at commit.
+    const bool known_count =
+#ifndef SS_BACKEND_VULKAN
+        !spirula::graph::capacity();
+#else
+        true;
+#endif
+    if (known_count && bin.probing != 1 && engine().fwd.macro_log2 == bin.macro_log2) {
+        bin.pairs_per_splat = (double)pair_count /
                               (double)std::max<int64_t>(depths_nd.numel(), 1);
         bin.pairs_typical = bin.typical_at == bin.macro_log2
             ? 0.9 * bin.pairs_typical + 0.1 * bin.pairs_per_splat : bin.pairs_per_splat;
         bin.typical_at = bin.macro_log2;
     }
     engine().isect_peak_pairs = std::max(engine().isect_peak_pairs, (int64_t)depths_nd.numel());
-    engine().isect_peak_count = std::max(engine().isect_peak_count, (int64_t)flatten_ids.size());
-    engine().isect_last_count = (int64_t)flatten_ids.size();
+    if (known_count) {
+        engine().isect_peak_count = std::max(engine().isect_peak_count, pair_count);
+        engine().isect_last_count = pair_count;
+    }
     if (engine().in_train_step) {
         engine().isect_train_pairs =
             std::max(engine().isect_train_pairs, (int64_t)depths_nd.numel());
-        engine().isect_train_count =
-            std::max(engine().isect_train_count, (int64_t)flatten_ids.size());
-        engine().isect_train_last = (int64_t)flatten_ids.size();
+        if (known_count) {
+            engine().isect_train_count =
+                std::max(engine().isect_train_count, pair_count);
+            engine().isect_train_last = pair_count;
+        }
     }
     if (engine().fwd.macro_log2 > macro_before) {
         // The intersect had to coarsen. That size is now a floor, and any
@@ -577,12 +648,6 @@ void forward_3dgs(
     }
 
     // --- Rasterization forward ---
-    RenderOutput::TensorTuple renders;
-    RenderOutput::TensorTuple distortions;
-    DeviceTensor3D<float> render_Ts;
-    DeviceTensor3D<int32_t> last_ids;
-    DeviceTensor3D<float> render_median;
-
     if (stochastic) {
         const int kind = !engine_primitive_eval3d(primitive) ? 0 : primitive == "2dgs" ? 2 : 1;
         auto [r, rTs] = rasterize_stochastic_fwd(
@@ -596,7 +661,7 @@ void forward_3dgs(
             _engine_stochastic_frame(primitive, sh_degree, output_normal, !ellipse.by_tile_only),
             engine().fwd.kernel_cut);
         renders = r; render_Ts = rTs;
-    } else if (primitive == "3dgs") {
+    } else if (primitive == "3dgs" && !custom_raster) {
         auto [r, rTs, lids, dist, med] = rasterize_to_pixels_3dgs_fwd(
             engine().cur_num_splats,
             in_splats, engine().fwd.splats_s, engine().fwd.gaussian_ids,

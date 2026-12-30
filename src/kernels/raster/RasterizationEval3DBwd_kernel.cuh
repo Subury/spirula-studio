@@ -369,8 +369,9 @@ __global__ void rasterize_to_pixels_bwd_kernel(
     // do this in batches
 
     int32_t range_start = tile_offsets[tile_id];
+    // With GPU-sized bins, one extra offset holds the actual end on device.
     int32_t range_end =
-        (image_id == I - 1) && (tile_id == tile_width * tile_height - 1)
+        n_isects != UINT32_MAX && (image_id == I - 1) && (tile_id == tile_width * tile_height - 1)
             ? n_isects
             : tile_offsets[tile_id + 1];
     uint SPLAT_BATCH_SIZE = SPLAT_BATCH_SIZE_CONST;
